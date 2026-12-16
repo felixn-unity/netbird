@@ -6,7 +6,7 @@
 }
 
 :80 {
-	@grpc path /signalexchange.SignalExchange/* /management.ManagementService/*
+	@grpc path /signalexchange.SignalExchange/* /management.ManagementService/* /flow.FlowService/*
 	reverse_proxy @grpc h2c://netbird-server:80
 
 	@backend path /api/* /oauth2/* /relay* /ws-proxy/*

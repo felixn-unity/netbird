@@ -28,6 +28,9 @@ services:
       - AUTH_REDIRECT_URI=/nb-auth
       - AUTH_SILENT_REDIRECT_URI=/nb-silent-auth
       - LETSENCRYPT_DOMAIN=none
+      # Shows Traffic Events, which the stock dashboard hides on unlicensed
+      # self-hosted installs. Other licensed screens appear too and stay empty.
+      - NETBIRD_LICENSED=${DASHBOARD_LICENSED:-true}
 
   netbird-server:
     build:
@@ -42,4 +45,42 @@ services:
       - ./config.yaml:/etc/netbird/config.yaml:ro
     environment:
       - NB_SCIM_TOKEN_SHA256=${SCIM_TOKEN_SHA256:-}
+      # Traffic events: peers stream flows to this URL; NDJSON lands in ./data/export.
+      - NB_TRAFFIC_EVENTS_URL=${TRAFFIC_EVENTS_URL:-http://localhost:8091}
+      - NB_TRAFFIC_EVENTS_SECRET=${TRAFFIC_EVENTS_SECRET:-}
+      - NB_TRAFFIC_EVENTS_EXPORT_DIR=/var/lib/netbird/export
     command: ["--config", "/etc/netbird/config.yaml"]
+
+  # Optional test peers: docker compose --profile clients up -d
+  # Each client shares the network namespace of a forwarder that maps
+  # localhost:8091 to Caddy, so the URLs management hands out work unchanged.
+  fwd-a: &forwarder
+    image: alpine/socat:latest
+    profiles: [clients]
+    command: ["tcp-listen:8091,fork,reuseaddr", "tcp-connect:caddy:80"]
+    depends_on: [caddy]
+  fwd-b: *forwarder
+
+  client-a: &client
+    image: netbirdio/netbird:${CLIENT_IMAGE_TAG:-latest}
+    profiles: [clients]
+    network_mode: "service:fwd-a"
+    cap_add: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      - NB_SETUP_KEY=${CLIENT_SETUP_KEY:-}
+      - NB_MANAGEMENT_URL=http://localhost:8091
+      - NB_HOSTNAME=test-client-a
+      - NB_WG_KERNEL_DISABLED=true
+      - NB_LOG_LEVEL=info
+    depends_on: [fwd-a]
+  client-b:
+    <<: *client
+    network_mode: "service:fwd-b"
+    environment:
+      - NB_SETUP_KEY=${CLIENT_SETUP_KEY:-}
+      - NB_MANAGEMENT_URL=http://localhost:8091
+      - NB_HOSTNAME=test-client-b
+      - NB_WG_KERNEL_DISABLED=true
+      - NB_LOG_LEVEL=info
+    depends_on: [fwd-b]

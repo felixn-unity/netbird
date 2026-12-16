@@ -17,6 +17,8 @@ set_if_empty RELAY_AUTH_SECRET "$(openssl rand -hex 24)"
 set_if_empty SESSION_COOKIE_KEY "$(openssl rand -hex 16)"
 grep -qE '^SCIM_TOKEN=' .env || echo 'SCIM_TOKEN=' >> .env
 set_if_empty SCIM_TOKEN "nbscim_$(openssl rand -hex 32)"
+grep -qE '^TRAFFIC_EVENTS_SECRET=' .env || echo 'TRAFFIC_EVENTS_SECRET=' >> .env
+set_if_empty TRAFFIC_EVENTS_SECRET "$(openssl rand -hex 32)"
 
 set -a
 # shellcheck disable=SC1091

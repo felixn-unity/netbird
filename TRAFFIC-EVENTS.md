@@ -91,8 +91,9 @@ resources and routes is cached for 30 seconds.
 
 ### Local store
 
-- **Engine.** SQLite by default (`traffic_events.db` in the data directory), or
-  Postgres, selected the same way as the activity store. It is kept out of the
+- **Engine.** Follows the main store unless set: SQLite uses its own file
+  (`traffic_events.db` in the data directory), Postgres reuses the main DSN.
+  Same pattern as the proxy access log store. It is kept out of the
   main store: SQLite allows one writer, and flow volume should not slow down
   management.
 - **Columns.** One row per reported event, denormalized: IDs plus the names
@@ -146,9 +147,9 @@ Line format: the API's `NetworkTrafficEvent` plus `account_id`, `@timestamp`
 | `NB_TRAFFIC_EVENTS_INTERVAL` | `1m` | Client aggregation window |
 | `NB_TRAFFIC_EVENTS_DNS_COLLECTION` | `false` | Also log DNS traffic to the NetBird resolver |
 | `NB_TRAFFIC_EVENTS_EXIT_NODE_COLLECTION` | `false` | Also log traffic through exit nodes |
-| `NB_TRAFFIC_EVENTS_STORE_ENGINE` | `sqlite` | `sqlite` or `postgres` |
+| `NB_TRAFFIC_EVENTS_STORE_ENGINE` | main store engine | `sqlite` or `postgres` |
 | `NB_TRAFFIC_EVENTS_SQLITE_FILE` | `traffic_events.db` | Relative to the data directory |
-| `NB_TRAFFIC_EVENTS_POSTGRES_DSN` | | Required for `postgres` |
+| `NB_TRAFFIC_EVENTS_POSTGRES_DSN` | main store DSN | Postgres connection string |
 | `NB_TRAFFIC_EVENTS_RETENTION` | `48h` | See retention |
 | `NB_TRAFFIC_EVENTS_MAX_RETENTION` | `168h` | See retention |
 | `NB_TRAFFIC_EVENTS_EXPORT_DIR` | unset, no export | NDJSON output directory |
@@ -204,6 +205,15 @@ stops management from starting, rather than silently disabling the feature.
 - The receiver lives inside management, which is single-active. To scale it out
   later, run it as its own deployment: everything it needs is the store, the
   secret and the traffic DB, and the token already carries the account and peer.
+
+## Local stack
+
+`dev/okta-local` has it on: `up.sh` generates `TRAFFIC_EVENTS_SECRET`, Caddy
+routes `/flow.FlowService/*`, the dashboard runs with `NETBIRD_LICENSED=true`,
+and NDJSON lands in `dev/okta-local/data/export`. Two disposable test peers
+run with `docker compose --profile clients up -d` once `CLIENT_SETUP_KEY` is
+set in `.env`. They share a forwarder's network namespace so the
+`localhost:8091` URLs management hands out reach Caddy.
 
 ## Not done yet
 
