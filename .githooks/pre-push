@@ -1,7 +1,7 @@
 #!/bin/bash
 
 echo "Running pre-push hook..."
-if ! make lint; then
+if ! make lint || ! make build-backend; then
     echo ""
     echo "Hint: To push without verification, run:"
     echo "  git push --no-verify"
