@@ -1,0 +1,386 @@
+# Global relays on GKE
+
+How to run NetBird relays in several regions for this fork, so peers that cannot
+connect directly always have a nearby, redundant relay. Everything here is read
+from the code in this repository; file references point at the rule each
+decision rests on.
+
+## What a relay does
+
+Peers first try a direct WireGuard® connection (ICE, with STUN for NAT
+discovery). When that fails, traffic goes through a relay over TLS. Relays are
+end-to-end encrypted transport only: they never see plaintext. They hold no
+persistent state, so they scale and fail over freely, with one rule: **every
+relay instance needs its own public address** (see below).
+
+## How clients use relays
+
+1. **Management sends every peer the same list** of relay URLs from its config
+   (`Relay.Addresses`), with short-lived credentials
+   (`management/internals/shared/grpc/token_mgr.go`). Changing the list in
+   management reaches connected peers on their next sync.
+2. **Each peer races the list and keeps the first relay that answers** as its
+   "home" relay (`shared/relay/client/picker.go:38`). At most 7 connections
+   start at once (`picker.go:17`). In practice this is a latency race, so
+   a peer in Singapore homes on the Singapore relay without any GeoDNS.
+3. **The relay tells the peer its instance address**, which is the relay's
+   `--exposed-address` (`relay/server/handshake.go`). Peers exchange that
+   address through Signal when they connect.
+4. **Two peers in different regions meet on one relay**: the controller peer's
+   home relay (`client/internal/peer/worker_relay.go:130`). The controller is
+   the peer with the higher public key (`client/internal/peer/conn.go:1392`),
+   so either peer's region can be chosen. The other peer opens a second, "foreign"
+   connection to that relay (`shared/relay/client/manager.go`).
+5. **When a relay dies, its peers reconnect** to the next fastest one, with
+   backoff (`shared/relay/client/guard.go`). Peer-to-peer tunnels on that relay
+   re-establish over the new home relay.
+
+### Why each instance needs a unique address
+
+Relays keep their connected peers in memory, per process (`relay/server/relay.go`).
+If two replicas share one exposed address, two peers on different replicas both
+believe they are on the same relay and wait for each other forever. The code
+states the intended design (`relay/cmd/root.go:34`): peers may reach relays
+through a common name, but each instance's own address is what gets
+distributed. So:
+
+- Every pod gets a unique `NB_EXPOSED_ADDRESS`, such as
+  `rels://relay-eu-0.relay.example.com:443`, that resolves to that pod alone.
+- Management lists those per-instance URLs. A shared load-balanced name in front
+  of several replicas is only safe for the *home* pick and adds nothing over
+  listing the instances, so this design does not use one.
+
+## Topology
+
+| Region | Instances | Addresses |
+| --- | --- | --- |
+| europe-west1 | 2 | `relay-eu-0`, `relay-eu-1` |
+| us-central1 | 2 | `relay-us-0`, `relay-us-1` |
+| asia-southeast1 | 2 | `relay-ap-0`, `relay-ap-1` |
+
+- Two instances per region give zonal redundancy; spread them across zones.
+- Six URLs stay under the picker's 7 concurrent connections, so every relay is
+  raced at once. With more than 7, later URLs only start once earlier attempts
+  finish, which slows the first connection. Add regions rather than replicas.
+- Each region is its own GKE cluster (or one regional cluster per region), so a
+  regional outage takes out only that region's relays.
+- Relays are independent of management. A relay region can run without
+  management, Signal or the database in that region.
+
+## Per-instance requirements
+
+| Need | Value |
+| --- | --- |
+| Image | `netbirdio/relay:<same version as management>` (unchanged in this fork) |
+| Exposed address | `rels://<unique-host>:443` |
+| TCP 443 | WebSocket transport, path `/relay` (`shared/relay/constants.go`) |
+| UDP 443 | QUIC transport; only when the relay terminates TLS itself (`relay/server/server.go:149`) |
+| UDP 3478 | Embedded STUN (`--enable-stun`), optional but recommended |
+| TLS | Certificate for the unique host, in the pod (`--tls-cert-file`, `--tls-key-file`) |
+| Auth | `NB_AUTH_SECRET` equal to management's `Relay.Secret` (legacy tokens), or peer auth (below) |
+| 9000 | `/health` (readiness only, see Probes) |
+| 9090 | Prometheus `/metrics` |
+
+Every flag is also an environment variable: `--exposed-address` becomes
+`NB_EXPOSED_ADDRESS` (`relay/cmd/env.go`).
+
+**Keep TLS in the pod and use an L4 passthrough load balancer.** An L7 load
+balancer (Ingress, Gateway) terminates TLS, which disables QUIC and leaves only
+WebSocket. QUIC matters for throughput and for networks that handle UDP better.
+
+## GKE resources per region
+
+Below is a complete example for `europe-west1`. Repeat per region with the
+region code changed.
+
+### Certificate
+
+One wildcard certificate covers every instance. With cert-manager and Cloud DNS
+(DNS-01):
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: relay-wildcard
+  namespace: netbird-relay
+spec:
+  secretName: relay-tls
+  dnsNames:
+    - "*.relay.example.com"
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt-dns01
+```
+
+The relay reads the files once at start; a renewal needs a rolling restart
+(cert-manager plus a reloader such as stakater/Reloader handles this).
+
+### Auth secret
+
+```bash
+kubectl -n netbird-relay create secret generic relay-auth \
+  --from-literal=secret="$(openssl rand -base64 32)"
+```
+
+The same value goes into management's `Relay.Secret`. Keep it in Secret
+Manager and sync it to each cluster (External Secrets or the Secret Manager CSI
+driver) rather than copying by hand.
+
+### StatefulSet
+
+A StatefulSet gives each pod a stable name, which becomes its unique address.
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: relay-eu
+  namespace: netbird-relay
+spec:
+  serviceName: relay-eu
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: netbird-relay}
+  template:
+    metadata:
+      labels: {app: netbird-relay}
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: netbird-relay}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: relay
+          image: netbirdio/relay:<version>
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: NB_EXPOSED_ADDRESS
+              value: "rels://$(POD_NAME).relay.example.com:443"
+            - name: NB_LISTEN_ADDRESS
+              value: ":443"
+            - name: NB_TLS_CERT_FILE
+              value: /tls/tls.crt
+            - name: NB_TLS_KEY_FILE
+              value: /tls/tls.key
+            - name: NB_AUTH_SECRET
+              valueFrom: {secretKeyRef: {name: relay-auth, key: secret}}
+            - name: NB_ENABLE_STUN
+              value: "true"
+            - name: NB_STUN_PORTS
+              value: "3478"
+            - name: NB_LOG_LEVEL
+              value: info
+          ports:
+            - {name: wss, containerPort: 443, protocol: TCP}
+            - {name: quic, containerPort: 443, protocol: UDP}
+            - {name: stun, containerPort: 3478, protocol: UDP}
+            - {name: health, containerPort: 9000, protocol: TCP}
+            - {name: metrics, containerPort: 9090, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /health, port: health}
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket: {port: wss}
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "1", memory: 512Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: relay-tls}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: relay-eu
+  namespace: netbird-relay
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: netbird-relay}
+```
+
+The pod name (`relay-eu-0`, `relay-eu-1`) is used directly as the host name, so
+name the StatefulSet `relay-<region>`.
+
+### One load balancer per pod
+
+Each pod gets its own external passthrough Network Load Balancer, with a reserved
+static IP, selecting that pod by name. TCP and UDP share the IP:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: relay-eu-0
+  namespace: netbird-relay
+  annotations:
+    cloud.google.com/l4-rbs: "enabled"
+    networking.gke.io/load-balancer-ip-addresses: relay-eu-0-ip
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    statefulset.kubernetes.io/pod-name: relay-eu-0
+  ports:
+    - {name: wss, port: 443, targetPort: 443, protocol: TCP}
+    - {name: quic, port: 443, targetPort: 443, protocol: UDP}
+    - {name: stun, port: 3478, targetPort: 3478, protocol: UDP}
+```
+
+- `cloud.google.com/l4-rbs` selects the backend-service-based NLB, which is
+  what allows TCP and UDP on one Service. Confirm mixed-protocol support for your
+  GKE version before rollout.
+- `externalTrafficPolicy: Local` keeps the client's source IP, which STUN must
+  see to report the right reflexive address.
+- Reserve the static IPs first, one per pod:
+  `gcloud compute addresses create relay-eu-0-ip --region europe-west1`.
+
+### DNS
+
+One A record per pod, pointing at its static IP:
+
+```text
+relay-eu-0.relay.example.com  A  <relay-eu-0-ip>
+relay-eu-1.relay.example.com  A  <relay-eu-1-ip>
+```
+
+Manage them in Terraform next to the IP reservations, or with ExternalDNS
+reading the Services. Static IPs mean the records never change on pod restarts.
+
+### Node pool
+
+Relays are bandwidth-bound. Run them on a dedicated node pool (taint plus
+toleration) with machine types that have high egress bandwidth, and size CPU from
+the `netbird_relay_*` metrics after a load test. Scaling out means adding a pod,
+its Service, its IP and its DNS record, then listing it in management.
+
+## Management configuration
+
+### Standalone management (`management.json`)
+
+```json
+"Relay": {
+  "Addresses": [
+    "rels://relay-eu-0.relay.example.com:443",
+    "rels://relay-eu-1.relay.example.com:443",
+    "rels://relay-us-0.relay.example.com:443",
+    "rels://relay-us-1.relay.example.com:443",
+    "rels://relay-ap-0.relay.example.com:443",
+    "rels://relay-ap-1.relay.example.com:443"
+  ],
+  "CredentialsTTL": "24h",
+  "Secret": "<relay-auth secret>"
+},
+"Stuns": [
+  {"Proto": "udp", "URI": "stun:relay-eu-0.relay.example.com:3478"},
+  {"Proto": "udp", "URI": "stun:relay-us-0.relay.example.com:3478"},
+  {"Proto": "udp", "URI": "stun:relay-ap-0.relay.example.com:3478"}
+]
+```
+
+### Combined server (`config.yaml`)
+
+Setting `relays` turns off the embedded relay; setting `stuns` turns off the
+embedded STUN (`combined/cmd/config.go:354`, `:370`):
+
+```yaml
+server:
+  relays:
+    addresses:
+      - "rels://relay-eu-0.relay.example.com:443"
+      - "rels://relay-eu-1.relay.example.com:443"
+      - "rels://relay-us-0.relay.example.com:443"
+      - "rels://relay-us-1.relay.example.com:443"
+      - "rels://relay-ap-0.relay.example.com:443"
+      - "rels://relay-ap-1.relay.example.com:443"
+    credentialsTTL: "24h"
+    secret: "<relay-auth secret>"
+  stuns:
+    - uri: "stun:relay-eu-0.relay.example.com:3478"
+    - uri: "stun:relay-us-0.relay.example.com:3478"
+    - uri: "stun:relay-ap-0.relay.example.com:3478"
+```
+
+Restart management after changing the list; peers pick it up on their next
+sync.
+
+## Authentication
+
+Two models exist; this deployment starts with the first.
+
+1. **Shared secret (legacy tokens).** Management signs relay tokens with
+   `Relay.Secret`; every relay verifies with the same `NB_AUTH_SECRET`
+   (`relay/cmd/root.go:68`). Simple, but every relay holds a secret that can mint
+   tokens. Rotate by changing management and all relays together.
+2. **Peer auth (bound tokens), the long-term model.** Management signs tokens
+   bound to each peer's keys with an Ed25519 key (`PeerAuth.SigningKeyFile`) and
+   logs the public key at start ("peer auth signing key id …, public key …",
+   `token_mgr.go:404`). Relays only hold public keys, so a compromised relay
+   cannot mint tokens. Rollout order:
+   1. Give every relay `NB_PEER_AUTH_PUBLIC_KEYS=<base64 key>` and
+      `NB_PEER_AUTH_HOSTNAMES=<its unique host>`, keeping `NB_AUTH_SECRET`.
+   2. Then set `SigningKeyFile` in management (Signal must list the key too).
+   3. Once all clients are on versions that send auth keys, switch relays to
+      `NB_PEER_AUTH_REQUIRED=true` and remove `NB_AUTH_SECRET`; the two are
+      mutually exclusive (`relay/cmd/root.go:72`).
+   During a key rotation, list both public keys.
+
+## Probes and monitoring
+
+- **Readiness:** `GET :9000/health`. It checks the listeners, then dials the
+  relay's own public `wss://` address and authenticates (`relay/healthcheck/`).
+  That catches a broken certificate or DNS record, but depends on the load
+  balancer path, so it is not used for liveness.
+- **Liveness:** TCP on 443.
+- **Metrics:** `:9090/metrics`. Alert on readiness failures per instance, on
+  certificate expiry, and on connection counts dropping to zero in one region
+  while others carry load.
+- **Client side:** `netbird status -d` shows the relays a peer sees and which is
+  connected; client logs show `chosen home Relay server: <url>`.
+
+## Verification after rollout
+
+1. From outside, per instance:
+   `curl -sI https://relay-eu-0.relay.example.com/relay` answers (an upgrade
+   error is expected for a plain request; a TLS or connection error is not).
+2. `kubectl -n netbird-relay get pods` shows all ready; readiness proves the
+   self-dial over the public address.
+3. Restart management with the new list. On a test peer in each region,
+   `netbird status -d` shows the full list and a home relay in that region.
+4. Force relayed traffic between two test peers in different regions (block
+   UDP between them) and confirm they connect and stay connected.
+5. Delete one relay pod and confirm its peers move to another relay within the
+   backoff window and their tunnels recover.
+
+## Capacity and cost
+
+- Egress is the dominant cost: relayed traffic leaves GCP once per direction.
+  Measure how much traffic is relayed (`netbird status -d` shows relayed vs
+  P2P) before sizing.
+- Each pod adds one static IP and one NLB forwarding rule.
+- Good direct connectivity (UDP allowed, STUN reachable) keeps most traffic P2P
+  and off the relays.
+
+## Related limits
+
+- Signal does not scale horizontally in this codebase: its cross-instance
+  dispatcher only delivers to peers on the same process
+  (`signal/server/signal.go:171` and the `signal-dispatcher` module). Run one
+  Signal instance with fast restart; relays do not depend on Signal being in
+  every region.
+- Management runs as one active instance on Postgres with fast failover. Its
+  peer update fan-out (`update_channel/updatechannel.go`) and global lock
+  (`store/sql_store.go:124`) are per process, so a second active replica would
+  leave peers on the other replica with stale network maps. Relays keep
+  carrying traffic while management fails over.
