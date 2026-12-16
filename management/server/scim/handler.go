@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -160,6 +161,7 @@ func (h *handler) patchUser(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	logPatch(r, "user", id, &req)
 	user, err := h.svc.PatchUser(r.Context(), id, &req)
 	respond(w, http.StatusOK, user, err)
 }
@@ -233,6 +235,7 @@ func (h *handler) replaceGroup(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &res) {
 		return
 	}
+	log.WithContext(r.Context()).Debugf("SCIM: PUT group %s: displayName set=%t members=%v", id, res.DisplayName != "", referenceValues(res.Members))
 	group, err := h.svc.ReplaceGroup(r.Context(), id, &res)
 	respond(w, http.StatusOK, group, err)
 }
@@ -246,6 +249,7 @@ func (h *handler) patchGroup(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	logPatch(r, "group", id, &req)
 	if _, err := h.svc.PatchGroup(r.Context(), id, &req); err != nil {
 		writeError(w, err)
 		return
@@ -263,6 +267,43 @@ func (h *handler) deleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// logPatch records the shape of a PATCH at debug level: op, path and the value's
+// keys or member IDs, never attribute values such as emails.
+func logPatch(r *http.Request, kind, id string, req *patchRequest) {
+	if !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	ops := make([]string, 0, len(req.Operations))
+	for _, op := range req.Operations {
+		ops = append(ops, fmt.Sprintf("%s path=%q value=%s", op.Op, op.Path, describeValue(op.Value)))
+	}
+	log.WithContext(r.Context()).Debugf("SCIM: PATCH %s %s: %s", kind, id, strings.Join(ops, "; "))
+}
+
+func describeValue(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "none"
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return "{" + strings.Join(keys, ",") + "}"
+	case []any:
+		ids := make([]string, 0, len(val))
+		for _, item := range val {
+			if m, ok := item.(map[string]any); ok {
+				ids = append(ids, fmt.Sprint(m["value"]))
+			}
+		}
+		return fmt.Sprintf("list%v", ids)
+	default:
+		return fmt.Sprintf("%T", v)
+	}
 }
 
 func pathID(w http.ResponseWriter, r *http.Request) (string, bool) {
