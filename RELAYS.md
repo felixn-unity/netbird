@@ -412,7 +412,7 @@ What it confirms or suggests:
   is either not offered or not chosen by those relays; WebSocket over TCP 443 is
   the transport that always works through firewalls. QUIC stays worth offering,
   but do not depend on it.
-- **STUN on TCP-friendly ports 443 and 5555 as well as 3478**: UDP 3478 is often
+- **STUN on UDP ports 443 and 5555 as well as 3478**: UDP 3478 is often
   blocked in corporate networks, so offering STUN on extra UDP ports raises the
   share of direct (P2P) connections. The embedded STUN accepts several ports
   (`NB_STUN_PORTS=3478,5555`); UDP 443 is taken by QUIC on the relay pods, so a
