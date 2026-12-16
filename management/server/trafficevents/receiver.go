@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"io"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -62,14 +62,8 @@ type receiver struct {
 	accounts accountLookup
 	enricher *enricher
 	settings extra_settings.Manager
-	groups   peerGroupSource
 	queue    chan pending
 	now      func() time.Time
-}
-
-// peerGroupSource returns the IDs of the groups a peer belongs to.
-type peerGroupSource interface {
-	GetPeerGroupIDs(ctx context.Context, accountID, peerID string) ([]string, error)
 }
 
 // accountLookup finds the account a peer belongs to.
@@ -84,13 +78,12 @@ type streamPeer struct {
 	key       string
 }
 
-func newReceiver(tokens *tokenSigner, accounts accountLookup, enricher *enricher, settings extra_settings.Manager, groups peerGroupSource) *receiver {
+func newReceiver(tokens *tokenSigner, accounts accountLookup, enricher *enricher, settings extra_settings.Manager) *receiver {
 	return &receiver{
 		tokens:   tokens,
 		accounts: accounts,
 		enricher: enricher,
 		settings: settings,
-		groups:   groups,
 		queue:    make(chan pending, queueSize),
 		now:      time.Now,
 	}
@@ -153,13 +146,12 @@ func (r *receiver) authenticate(ctx context.Context) (*streamPeer, error) {
 	if err != nil {
 		return nil, status.Error(codes.PermissionDenied, "unknown peer")
 	}
-	snap, err := r.enricher.account(ctx, accountID)
+	_, p, err := r.enricher.peer(ctx, accountID, claims.PeerID)
 	if err != nil {
 		log.WithContext(ctx).Errorf("traffic events: %v", err)
 		return nil, status.Error(codes.Unavailable, "account unavailable")
 	}
-	p, ok := snap.peers[claims.PeerID]
-	if !ok {
+	if p == nil {
 		return nil, status.Error(codes.PermissionDenied, "unknown peer")
 	}
 	return &streamPeer{accountID: accountID, peerID: p.ID, key: p.Key}, nil
@@ -197,17 +189,16 @@ func keyMatches(raw []byte, stored string) bool {
 // without an ack would leak.
 func (r *receiver) accept(ctx context.Context, peer *streamPeer, ev *flowproto.FlowEvent, acks chan<- writeResult) error {
 	id := ev.GetEventId()
-	if !r.collecting(ctx, peer) {
-		return deliver(ctx, acks, writeResult{id: id})
-	}
-	snap, err := r.enricher.account(ctx, peer.accountID)
+	snap, reporter, err := r.enricher.peer(ctx, peer.accountID, peer.peerID)
 	if err != nil {
 		log.WithContext(ctx).Errorf("traffic events: %v", err)
 		return status.Error(codes.Unavailable, "account unavailable")
 	}
-	reporter, ok := snap.peers[peer.peerID]
-	if !ok {
+	if reporter == nil {
 		return status.Error(codes.PermissionDenied, "unknown peer")
+	}
+	if !r.collecting(ctx, peer, snap.groups[peer.peerID]) {
+		return deliver(ctx, acks, writeResult{id: id})
 	}
 
 	p := pending{
@@ -224,26 +215,17 @@ func (r *receiver) accept(ctx context.Context, peer *streamPeer, ev *flowproto.F
 	}
 }
 
-// collecting reports whether the account still wants events from this peer.
-// A lookup error keeps collecting: the peer was enabled when it got its token.
-func (r *receiver) collecting(ctx context.Context, peer *streamPeer) bool {
+// collecting reports whether the account still wants events from this peer,
+// using group membership from the account snapshot rather than a store query
+// per event. A settings lookup error keeps collecting: the peer was enabled
+// when it got its token.
+func (r *receiver) collecting(ctx context.Context, peer *streamPeer, peerGroups []string) bool {
 	extra, err := r.settings.GetExtraSettings(ctx, peer.accountID)
 	if err != nil {
 		log.WithContext(ctx).Debugf("traffic events: read settings: %v", err)
 		return true
 	}
-	if !extra.FlowEnabled {
-		return false
-	}
-	if len(extra.FlowGroups) == 0 {
-		return true
-	}
-	groups, err := r.groups.GetPeerGroupIDs(ctx, peer.accountID, peer.peerID)
-	if err != nil {
-		log.WithContext(ctx).Debugf("traffic events: read peer groups: %v", err)
-		return true
-	}
-	return peerSelected(extra, groups)
+	return peerSelected(extra, peerGroups)
 }
 
 func deliver(ctx context.Context, acks chan<- writeResult, res writeResult) error {

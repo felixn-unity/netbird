@@ -29,7 +29,6 @@ const (
 // Deps are the management components the service reads from.
 type Deps struct {
 	Accounts    Accounts
-	Groups      peerGroupSource
 	Permissions PermissionValidator
 	// MainDB holds the settings table.
 	MainDB     *gorm.DB
@@ -91,7 +90,7 @@ func NewService(ctx context.Context, cfg *Config, deps Deps) (*Service, error) {
 		store:      evStore,
 		settings:   settings,
 		flowConfig: &FlowConfigBuilder{cfg: cfg, tokens: tokens},
-		receiver:   newReceiver(tokens, deps.Accounts, newEnricher(deps.Accounts, deps.DNSDomain), settings, deps.Groups),
+		receiver:   newReceiver(tokens, deps.Accounts, newEnricher(deps.Accounts, deps.DNSDomain), settings),
 		sink:       sink,
 	}, nil
 }

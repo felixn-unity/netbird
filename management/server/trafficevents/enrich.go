@@ -21,6 +21,11 @@ import (
 
 const (
 	snapshotTTL = 30 * time.Second
+	// minReload stops a burst of unknown peer IDs from reloading the account
+	// on every stream.
+	minReload = 2 * time.Second
+	// maxClientIDLen caps the IDs the client reports, which are stored as text.
+	maxClientIDLen = 128
 
 	typeUnknown = "TYPE_UNKNOWN"
 	typeStart   = "TYPE_START"
@@ -48,6 +53,7 @@ type snapshot struct {
 	dnsDomain string
 	peers     map[string]*nbpeer.Peer
 	peersByIP map[netip.Addr]*nbpeer.Peer
+	groups    map[string][]string
 	users     map[string]*types.User
 	policies  map[string]string
 	resources map[string]*resourceTypes.NetworkResource
@@ -84,6 +90,29 @@ func (e *enricher) account(ctx context.Context, accountID string) (*snapshot, er
 		return s, nil
 	}
 
+	return e.reload(ctx, accountID)
+}
+
+// peer returns the account snapshot and the peer in it. A peer missing from a
+// cached snapshot may have joined since, so the account is reloaded once.
+func (e *enricher) peer(ctx context.Context, accountID, peerID string) (*snapshot, *nbpeer.Peer, error) {
+	s, err := e.account(ctx, accountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p, ok := s.peers[peerID]; ok {
+		return s, p, nil
+	}
+	if e.now().Sub(s.loaded) < minReload {
+		return s, nil, nil
+	}
+	if s, err = e.reload(ctx, accountID); err != nil {
+		return nil, nil, err
+	}
+	return s, s.peers[peerID], nil
+}
+
+func (e *enricher) reload(ctx context.Context, accountID string) (*snapshot, error) {
 	v, err, _ := e.loads.Do(accountID, func() (any, error) {
 		acc, err := e.source.GetAccount(ctx, accountID)
 		if err != nil {
@@ -107,6 +136,7 @@ func (e *enricher) index(acc *types.Account) *snapshot {
 		dnsDomain: e.defaultDNSDomain,
 		peers:     make(map[string]*nbpeer.Peer, len(acc.Peers)),
 		peersByIP: make(map[netip.Addr]*nbpeer.Peer, len(acc.Peers)),
+		groups:    make(map[string][]string, len(acc.Peers)),
 		users:     acc.Users,
 		policies:  make(map[string]string, len(acc.Policies)),
 		resources: make(map[string]*resourceTypes.NetworkResource, len(acc.NetworkResources)),
@@ -122,6 +152,11 @@ func (e *enricher) index(acc *types.Account) *snapshot {
 		}
 		if p.IPv6.IsValid() {
 			s.peersByIP[p.IPv6] = p
+		}
+	}
+	for id, g := range acc.Groups {
+		for _, peerID := range g.Peers {
+			s.groups[peerID] = append(s.groups[peerID], id)
 		}
 	}
 	for _, p := range acc.Policies {
@@ -183,7 +218,7 @@ func (s *snapshot) toRow(accountID string, reporter *nbpeer.Peer, ev *flowproto.
 		row.ConnectionType = connectionRouted
 	}
 	s.setUser(row, srcPeer, dstPeer, reporter)
-	if ruleID := string(f.GetRuleId()); ruleID != "" {
+	if ruleID := clientID(f.GetRuleId()); ruleID != "" {
 		row.PolicyID = ruleID
 		row.PolicyName = s.policies[ruleID]
 	}
@@ -210,7 +245,7 @@ func (s *snapshot) endpoint(ep *endpointColumns, rawIP []byte, port int, resourc
 		return p
 	}
 
-	s.resource(ep, route.ResID(resourceID))
+	s.resource(ep, route.ResID(clientID(resourceID)))
 	return nil
 }
 
@@ -296,6 +331,16 @@ func eventID(b []byte) string {
 		return id.String()
 	}
 	return hex.EncodeToString(b)
+}
+
+// clientID turns an ID the client reported into text that any database
+// accepts: valid UTF-8, no NUL bytes, bounded length.
+func clientID(b []byte) string {
+	if len(b) > maxClientIDLen {
+		b = b[:maxClientIDLen]
+	}
+	s := strings.ToValidUTF8(string(b), "")
+	return strings.ReplaceAll(s, "\x00", "")
 }
 
 func clampInt64(v uint64) int64 {

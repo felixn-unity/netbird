@@ -10,7 +10,6 @@ import (
 
 	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	"github.com/netbirdio/netbird/management/server/integrations/extra_settings"
-	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/trafficevents"
 )
 
@@ -32,7 +31,6 @@ func (s *BaseServer) TrafficEvents() *trafficevents.Service {
 		conn := s.DBConn()
 		svc, err := trafficevents.NewService(context.Background(), cfg, trafficevents.Deps{
 			Accounts:    s.Store(),
-			Groups:      storePeerGroups{s.Store()},
 			Permissions: s.PermissionsManager(),
 			MainDB:      conn.DB(nil),
 			MainEngine:  conn.Engine(),
@@ -62,14 +60,4 @@ func (s *BaseServer) extraSettingsManager() extra_settings.Manager {
 		return te.Settings()
 	}
 	return integrations.NewManager(s.EventStore())
-}
-
-// storePeerGroups reads group membership straight from the store; the groups
-// manager depends on the account manager, which depends on this service.
-type storePeerGroups struct {
-	store store.Store
-}
-
-func (g storePeerGroups) GetPeerGroupIDs(ctx context.Context, accountID, peerID string) ([]string, error) {
-	return g.store.GetPeerGroupIDs(ctx, store.LockingStrengthNone, accountID, peerID)
 }

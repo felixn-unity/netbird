@@ -1,11 +1,13 @@
 package trafficevents
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -49,7 +51,12 @@ var (
 type fakeAccounts struct {
 	mu      sync.Mutex
 	account *types.Account
-	groups  map[string][]string
+}
+
+func (f *fakeAccounts) addPeer(p *nbpeer.Peer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.account.Peers[p.ID] = p
 }
 
 func (f *fakeAccounts) GetAccount(_ context.Context, accountID string) (*types.Account, error) {
@@ -68,12 +75,6 @@ func (f *fakeAccounts) GetAccountIDByPeerID(_ context.Context, _ store.LockingSt
 		return "", errors.New("not found")
 	}
 	return f.account.Id, nil
-}
-
-func (f *fakeAccounts) GetPeerGroupIDs(_ context.Context, _, peerID string) ([]string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.groups[peerID], nil
 }
 
 func testAccountData() *fakeAccounts {
@@ -102,8 +103,11 @@ func testAccountData() *fakeAccounts {
 				{ID: resourceID, Name: "orders-db", Type: resourceTypes.Host},
 			},
 			Routes: map[route.ID]*route.Route{"route-1": {ID: "route-1", NetID: "office", Description: "office lan"}},
+			Groups: map[string]*types.Group{
+				"grp-laptops": {ID: "grp-laptops", Peers: []string{laptopID}},
+				"grp-routers": {ID: "grp-routers", Peers: []string{routerID}},
+			},
 		},
-		groups: map[string][]string{laptopID: {"grp-laptops"}, routerID: {"grp-routers"}},
 	}
 }
 
@@ -133,7 +137,7 @@ func newHarness(t *testing.T) *harness {
 	evStore := openTestStore(t, dir)
 	accounts := testAccountData()
 	signer := newTokenSigner(cfg.Secret)
-	rcv := newReceiver(signer, accounts, newEnricher(accounts, "netbird.selfhosted"), settings, accounts)
+	rcv := newReceiver(signer, accounts, newEnricher(accounts, "netbird.selfhosted"), settings)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	writerDone := make(chan struct{})
@@ -156,10 +160,22 @@ func newHarness(t *testing.T) *harness {
 	return &harness{addr: lis.Addr().String(), store: evStore, settings: settings, signer: signer, accounts: accounts}
 }
 
+// testPostgresDSNEnv points the store tests at a disposable Postgres database.
+// Its traffic tables are dropped before every test.
+const testPostgresDSNEnv = "NB_TRAFFIC_EVENTS_TEST_POSTGRES_DSN"
+
 func openTestStore(t *testing.T, dir string) *eventStore {
 	t.Helper()
-	conn, err := db.OpenSqliteFile(context.Background(), dir, "traffic.db")
-	require.NoError(t, err)
+	var conn *db.Conn
+	var err error
+	if dsn := os.Getenv(testPostgresDSNEnv); dsn != "" {
+		conn, err = db.OpenPostgresWithoutPool(context.Background(), dsn)
+		require.NoError(t, err)
+		require.NoError(t, conn.DB(nil).Migrator().DropTable(&eventRow{}, &exportCursor{}))
+	} else {
+		conn, err = db.OpenSqliteFile(context.Background(), dir, "traffic.db")
+		require.NoError(t, err)
+	}
 	t.Cleanup(func() { _ = conn.Close() })
 	s, err := newEventStore(conn.DB(nil))
 	require.NoError(t, err)
@@ -380,4 +396,47 @@ func TestReceiverRefusesEventsForAnotherPeer(t *testing.T) {
 
 	assert.Equal(t, codes.PermissionDenied, status.Code(err), "a laptop token must not report router events: %v", err)
 	assert.Empty(t, storedRows(t, h.store), "the forged event must not be stored")
+}
+
+func TestReceiverAcceptsPeerThatJoinedAfterSnapshot(t *testing.T) {
+	h := newHarness(t)
+	client, acks := startClient(t, h, laptopID)
+	sendWhenReady(t, client, laptopToResource(uuid.New()))
+	waitAck(t, acks)
+
+	// A peer added after the account snapshot was cached must still be able to
+	// report once the reload window has passed.
+	newKey := append(make([]byte, 31), 7)
+	h.accounts.addPeer(&nbpeer.Peer{
+		ID: "peer-new", Key: base64.StdEncoding.EncodeToString(newKey), Name: "new-peer",
+		IP: netip.MustParseAddr("100.72.0.30"),
+	})
+	time.Sleep(minReload)
+
+	newClient, newAcks := startClient(t, h, "peer-new")
+	ev := laptopToResource(uuid.New())
+	ev.PublicKey = newKey
+	ev.FlowFields.SourceIp = netip.MustParseAddr("100.72.0.30").AsSlice()
+	sendWhenReady(t, newClient, ev)
+	waitAck(t, newAcks)
+
+	rows := storedRows(t, h.store)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "new-peer", rows[1].Source.Name, "the new peer should be resolved after the reload")
+}
+
+func TestReceiverStoresInvalidClientBytesSafely(t *testing.T) {
+	h := newHarness(t)
+	client, acks := startClient(t, h, laptopID)
+
+	ev := laptopToResource(uuid.New())
+	ev.FlowFields.RuleId = []byte{0xff, 0xfe, 'p', 0x00, 'x'}
+	ev.FlowFields.DestResourceId = bytes.Repeat([]byte{0xc3}, 500)
+	sendWhenReady(t, client, ev)
+	waitAck(t, acks)
+
+	rows := storedRows(t, h.store)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "px", rows[0].PolicyID, "invalid UTF-8 and NUL bytes should be stripped")
+	assert.LessOrEqual(t, len(rows[0].Destination.ID), maxClientIDLen)
 }
