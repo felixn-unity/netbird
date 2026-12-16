@@ -1,0 +1,60 @@
+# Local NetBird stack with Okta as the OIDC provider. Lab use only.
+# Management is built from this fork; signal, relay and dashboard use stock images.
+name: netbird-okta-local
+
+services:
+  management:
+    build:
+      context: ../..
+      dockerfile: management/Dockerfile.multistage
+    image: netbird-fork/management:dev
+    restart: unless-stopped
+    ports:
+      - "${MGMT_PORT:-33073}:33073"
+    volumes:
+      - ./data/management:/var/lib/netbird
+      - ./management.json:/etc/netbird/management.json:ro
+    command:
+      - --port=33073
+      - --log-file=console
+      - --log-level=debug
+      - --disable-anonymous-metrics=true
+      - --single-account-mode-domain=${SINGLE_ACCOUNT_DOMAIN:-netbird.local}
+      - --dns-domain=netbird.local
+
+  signal:
+    image: netbirdio/signal:${NETBIRD_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${SIGNAL_PORT:-10000}:80"
+    command: ["--log-file", "console", "--port", "80"]
+
+  relay:
+    image: netbirdio/relay:${NETBIRD_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${RELAY_PORT:-33080}:33080"
+    environment:
+      - NB_LOG_LEVEL=info
+      - NB_LISTEN_ADDRESS=:33080
+      - NB_EXPOSED_ADDRESS=rel://localhost:${RELAY_PORT:-33080}
+      - NB_AUTH_SECRET=${RELAY_AUTH_SECRET}
+
+  dashboard:
+    image: netbirdio/dashboard:${DASHBOARD_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_PORT:-8080}:80"
+    environment:
+      - NETBIRD_MGMT_API_ENDPOINT=http://localhost:${MGMT_PORT:-33073}
+      - NETBIRD_MGMT_GRPC_API_ENDPOINT=http://localhost:${MGMT_PORT:-33073}
+      - AUTH_AUTHORITY=${OKTA_ORG_URL}
+      - AUTH_CLIENT_ID=${OKTA_SPA_CLIENT_ID}
+      - AUTH_AUDIENCE=${OKTA_SPA_CLIENT_ID}
+      - AUTH_CLIENT_SECRET=
+      - USE_AUTH0=false
+      - AUTH_SUPPORTED_SCOPES=openid profile email offline_access
+      - AUTH_REDIRECT_URI=/nb-auth
+      - AUTH_SILENT_REDIRECT_URI=/nb-silent-auth
+      - NETBIRD_TOKEN_SOURCE=idToken
+      - LETSENCRYPT_DOMAIN=none
