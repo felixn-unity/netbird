@@ -227,6 +227,14 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_traffic_events", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		if te := s.TrafficEvents(); te != nil {
+			te.RegisterRoutes(apiRouter, s.PermissionsManager())
+		}
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_scim", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerSCIMEndpoints(apiRouter); err != nil {
@@ -337,6 +345,11 @@ func (s *BaseServer) GRPCServer() *grpc.Server {
 
 		// Register services contributed by external modules via the extension seam.
 		registerExtensions(gRPCAPIHandler, s.grpcExtensions)
+
+		if te := s.TrafficEvents(); te != nil {
+			te.RegisterGRPC(gRPCAPIHandler)
+			log.Info("FlowService registered on gRPC server")
+		}
 
 		return gRPCAPIHandler
 	})
