@@ -40,4 +40,6 @@ services:
     volumes:
       - ./data:/var/lib/netbird
       - ./config.yaml:/etc/netbird/config.yaml:ro
+    environment:
+      - NB_SCIM_TOKEN_SHA256=${SCIM_TOKEN_SHA256:-}
     command: ["--config", "/etc/netbird/config.yaml"]

@@ -15,11 +15,17 @@ set_if_empty() {
 set_if_empty DATASTORE_ENC_KEY "$(openssl rand -base64 32)"
 set_if_empty RELAY_AUTH_SECRET "$(openssl rand -hex 24)"
 set_if_empty SESSION_COOKIE_KEY "$(openssl rand -hex 16)"
+grep -qE '^SCIM_TOKEN=' .env || echo 'SCIM_TOKEN=' >> .env
+set_if_empty SCIM_TOKEN "nbscim_$(openssl rand -hex 32)"
 
 set -a
 # shellcheck disable=SC1091
 source .env
 set +a
+
+# Only the hash reaches the server; the token itself stays in .env.
+SCIM_TOKEN_SHA256="$(printf '%s' "$SCIM_TOKEN" | shasum -a 256 | cut -d' ' -f1)"
+export SCIM_TOKEN_SHA256
 
 python3 -I -c 'import os,sys; sys.stdout.write(os.path.expandvars(open("config.yaml.tmpl").read()))' > config.yaml
 if grep -q '\${' config.yaml; then
@@ -31,4 +37,5 @@ mkdir -p data
 docker compose up -d --build "$@"
 echo
 echo "NetBird: http://localhost:${HTTP_PORT}"
+echo "SCIM:    http://localhost:${HTTP_PORT}/api/scim/v2 (bearer token: SCIM_TOKEN in $(pwd)/.env)"
 echo "Logs:    docker compose -f $(pwd)/docker-compose.yml logs -f netbird-server"

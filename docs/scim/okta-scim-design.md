@@ -65,29 +65,24 @@ Okta ──HTTPS, Authorization: Bearer nbscim_…──▶ /api/scim/v2/*
 
 ## Authentication
 
-Config (management.json), for example:
+Environment variables on the management (or combined) server:
 
-```json
-"Scim": {
-  "Enabled": true,
-  "AccountID": "<account id>",
-  "InitiatorUserID": "<admin service user id>",
-  "ConnectorID": "okta-<xid>",
-  "TokenSHA256": "<hex sha256 of the token>"
-}
-```
+| Variable | Meaning |
+| --- | --- |
+| `NB_SCIM_TOKEN_SHA256` | Hex SHA-256 of the bearer token. SCIM is off when unset; a malformed value stops the server. |
+| `NB_SCIM_ACCOUNT_ID` | Optional. Without it the installation must have exactly one account. |
+| `NB_SCIM_CONNECTOR_ID` | Optional. Without it the account must have exactly one Okta identity provider. |
 
-- The token is generated once (`nbscim_` + 32 random bytes, base62) by a small
-  CLI helper, which prints the token and its hash. Only the hash is stored.
+- The token is `nbscim_` plus 32 random bytes in hex. Only its hash reaches the
+  server. `dev/okta-local/up.sh` generates it into the gitignored `.env`.
 - Requests compare `sha256(token)` with `subtle.ConstantTimeCompare`.
-- Fail closed: SCIM disabled, missing or malformed config, unknown account,
-  missing initiator, or a bad token all return 401, and the routes are not
-  registered at all when `Enabled` is false.
-- `InitiatorUserID` is an admin service user created once in the dashboard.
-  It attributes activity events to "SCIM" and satisfies existing rules that only
-  a service user may delete integration groups (`group.go`, `validateDeleteGroup`).
-- The token never reaches logs. Failed attempts log at warn without the token.
-- Requests are rate limited the same way PAT authentication is.
+- Failed attempts share a rate limit (5/s, burst 20) and then get 429.
+- Fail closed: no token, a wrong token, or another scheme get 401. A missing
+  account or connector gets 503 for every request.
+- SCIM acts as an admin service user named "Okta SCIM", created on first use and
+  not deletable. It attributes activity events and satisfies the rule that only
+  an admin service user may delete integration groups (`validateDeleteGroup`).
+- The token never reaches logs.
 
 ## Field mapping
 
@@ -125,6 +120,8 @@ Config (management.json), for example:
 - `POST /Users`:
   - `externalId` missing, empty, or not of the form `00u` + alphanumerics:
     400. The server never invents a user ID.
+  - The SCIM `id` is the Okta user ID itself. NetBird IDs are standard base64
+    and can contain `/`, which would break `/Users/{id}`.
   - ID already exists in this account: 409 (`uniqueness`).
   - ID exists in another account: 409, with no detail about the other account.
   - Otherwise create through `SaveOrAddUsers(addIfNotExists=true)`.
@@ -197,10 +194,14 @@ hardcoded to NetBird's cloud. Instead, one custom app does both login and SCIM:
 
 ## Concurrency
 
-- Group membership writes touch many users, so each SCIM write runs under the
-  account write lock, the same way the users handler calls `SaveOrAddUsers`.
-- Group delete runs its reference check and its writes inside one store
-  transaction, so a concurrent policy edit cannot slip in between.
+- SCIM writes are serialized by a mutex in the SCIM service, so concurrent Okta
+  requests cannot interleave read-modify-write on users' auto groups.
+- Known limitation: that mutex does not cover dashboard edits. A SCIM write that
+  races a dashboard edit of the same user can overwrite it, as two concurrent
+  dashboard edits already can.
+- Group delete is attempted first. Only when user membership is the last link is
+  membership stripped and the delete retried; if the retry is refused,
+  membership is restored.
 
 ## Testing
 
@@ -228,3 +229,7 @@ Three PRs inside the fork, each building and testing on its own:
   app; settled by the test-user step above.
 - Whether `members` pushed for users not yet assigned to the app occurs in
   practice; the 400 behaviour can be relaxed to skip with a warning if it does.
+- Approving a pending user through SCIM sends no network map update of its own,
+  as with dashboard approval.
+- Once SCIM owns a user or group (`issued=integration`), only an admin service
+  user can delete it, not the owner in the dashboard.
