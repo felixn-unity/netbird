@@ -34,6 +34,23 @@ if grep -q '\${' config.yaml; then
 fi
 mkdir -p data
 
+# EXPOSE_IP publishes the stack on one more host address, such as this host's
+# NetBird interface IP for a reverse proxy. Never 0.0.0.0.
+if [ -n "${EXPOSE_IP:-}" ]; then
+    if [ "$EXPOSE_IP" = "0.0.0.0" ]; then
+        echo "EXPOSE_IP=0.0.0.0 would publish the stack on every interface; use a specific IP" >&2
+        exit 1
+    fi
+    cat > docker-compose.override.yml <<YAML
+services:
+  caddy:
+    ports:
+      - "${EXPOSE_IP}:${HTTP_PORT}:80"
+YAML
+else
+    rm -f docker-compose.override.yml
+fi
+
 docker compose up -d --build "$@"
 echo
 echo "NetBird: http://localhost:${HTTP_PORT}"
