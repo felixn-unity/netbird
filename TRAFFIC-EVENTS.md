@@ -1,0 +1,212 @@
+# Traffic events, audit and access logs (fork)
+
+What self-hosted NetBird logs, what this fork adds, and how the logs leave the
+platform for Elastic, Sumo Logic or a similar log platform.
+
+## What exists
+
+| Log | Upstream self-hosted | This fork |
+| --- | --- | --- |
+| Audit events (`/api/events/audit`) | Yes, activity store | Unchanged |
+| Reverse-proxy access logs (`/api/events/proxy`) | Yes, with retention | Unchanged |
+| Traffic events (`/api/events/network-traffic`) | No, cloud-only | Receiver, local store, API, NDJSON export |
+| Event streaming to a SIEM | No, cloud-only | NDJSON files for any log shipper |
+
+Upstream already ships the client side. Every agent can collect flows and
+stream them over gRPC (`flow/proto/flow.proto`); only the server side is
+missing.
+
+- The client reads kernel conntrack on Linux in kernel mode, or hooks into the
+  userspace firewall and forwarder in userspace and netstack mode. It aggregates
+  flows over an interval and streams them to the receiver, retrying any event
+  that is not acknowledged. Code: `client/internal/netflow/`, `flow/client/`.
+- Management carries a per-peer `FlowConfig` in `NetbirdConfig.flow`, with the
+  receiver URL, an auth token, the interval and the collection flags.
+- In upstream the integrations module leaves all of it inert. It stores no flow
+  settings and returns an unchanged config from `ExtendNetBirdConfig`, so peers
+  are never told to send anything.
+
+## Architecture
+
+```text
+ peers ── gRPC stream FlowService.Events (Bearer token) ──▶ receiver (in management)
+   ▲                                                         │ verify token, peer key
+   │ FlowConfig {url, token, interval, enabled, ...}         │ enrich with names
+   │                                                         ▼ batched write, then ack
+ management ◀── settings (dashboard toggle, groups) ── traffic_events DB (local spool)
+   │                                                         │
+   └── GET /api/events/network-traffic ◀──── query ──────────┤
+                                                             ▼ exporter, cursor per sink
+                                       NDJSON files ──▶ Filebeat / Elastic Agent /
+                                                        Sumo collector / Fluent Bit
+```
+
+### Management
+
+- **Settings.** The dashboard toggles (enable, packet counters, limit to groups)
+  are stored in their own table, `traffic_event_settings`, in the main store.
+  The account settings table is untouched. No groups means all peers, matching
+  the dashboard text. Changing them pushes new config to the peers.
+- **Per-peer config.** A fork wrapper around `ExtendNetBirdConfig` adds
+  `FlowConfig` at all three places management sends `NetbirdConfig`: sync,
+  envelope sync and token refresh. A peer gets `enabled=true` only when the
+  feature is configured on the server, the account has it on, and the peer is in
+  one of the groups. A misconfigured receiver must not switch collection on,
+  because the client keeps unacknowledged events in memory with no limit.
+- **Token.** `base64url(payload).base64url(HMAC-SHA256(secret, payload))`, with
+  the payload holding the account ID, peer ID and expiry. The expiry is rounded
+  to a day and set seven days out, so the token only changes once a day and a
+  network-map update does not reconnect every flow stream.
+
+### Receiver
+
+- Registered on the management gRPC server, so it shares the management port and
+  TLS. Path: `/flow.FlowService/Events`.
+- Checks the token when the stream opens, sends a response header straight away
+  (the client requires one), then reads events.
+- Each event's `public_key` must be the key of the peer named in the token,
+  otherwise the stream is refused. One peer cannot report flows for another.
+- Events go to one batch writer: a single transaction about every 250 ms or every
+  1000 events. Acks are sent only after commit, so delivery is at least once.
+  Duplicates from client retries are dropped on the unique `event_id`.
+- If the account has turned the feature off, or the peer left the selected
+  groups, events are acknowledged and dropped.
+
+### Enrichment
+
+Rows are enriched when written, because Elastic and Sumo have no access to the
+management database. Per account, a snapshot of peers, users, policies, network
+resources and routes is cached for 30 seconds.
+
+- **Overlay IPs** resolve to the peer: name, DNS label, OS, geo location and
+  owner.
+- **Other IPs** use the resource ID the client attached. That ID is the route ID
+  before `:`, which is the network resource ID for resources. It resolves to a
+  host, subnet or domain resource, or to a classic route.
+- **Rule ID** resolves to the policy name.
+- **User** is the owner of the source peer, falling back to the destination
+  peer.
+- **Connection type** is `ROUTED` when either side is a resource or route, and
+  `P2P` otherwise.
+
+### Local store
+
+- **Engine.** SQLite by default (`traffic_events.db` in the data directory), or
+  Postgres, selected the same way as the activity store. It is kept out of the
+  main store: SQLite allows one writer, and flow volume should not slow down
+  management.
+- **Columns.** One row per reported event, denormalized: IDs plus the names
+  resolved at write time, so a query needs no joins.
+- **Indexes.** `(account_id, window_start)` for time-bounded queries,
+  `received_seq` for the exporter, plus the filter columns.
+- **Order.** One writer goroutine commits in order, so `received_seq` grows in
+  commit order and an exporter cursor never skips a row. This holds because
+  management runs one active instance.
+
+### Retention
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `NB_TRAFFIC_EVENTS_RETENTION` | `48h` | Rows older than this are deleted once every exporter has shipped them |
+| `NB_TRAFFIC_EVENTS_MAX_RETENTION` | `168h` | Rows older than this are deleted even if not shipped, with a warning. This bounds disk use while the log platform is down or not yet set up |
+
+With no exporter configured, only `NB_TRAFFIC_EVENTS_RETENTION` applies.
+
+### Export (shipping)
+
+- The exporter reads rows after its cursor (`traffic_export_cursors` table),
+  writes them, and only then advances the cursor. A crash re-sends a batch rather
+  than losing it.
+- The first sink is NDJSON files in `NB_TRAFFIC_EVENTS_EXPORT_DIR`, one JSON
+  object per line. Files rotate by size or every hour, and old ones are removed
+  after `NB_TRAFFIC_EVENTS_EXPORT_RETENTION`. Every common shipper tails files,
+  so nothing vendor-specific is needed until Elastic or Sumo is chosen:
+
+  | Platform | Shipper |
+  | --- | --- |
+  | Elastic | Filebeat `filestream` with the `ndjson` parser, or Elastic Agent |
+  | Sumo Logic | Installed Collector local file source, or the OpenTelemetry collector `filelog` receiver |
+  | Either | Fluent Bit `tail` input with the JSON parser |
+
+- On GKE, the export directory is a volume shared with a shipper sidecar, or the
+  node agent reads it from a `hostPath` or `emptyDir` mount.
+- A direct HTTP sink (Elastic `_bulk`, Sumo HTTP source) can be added later
+  behind the same cursor interface. Each sink keeps its own cursor, so a new
+  sink can start from the oldest row still stored.
+
+Line format: the API's `NetworkTrafficEvent` plus `account_id`, `@timestamp`
+(window end), `received_at` and `log_type: "traffic"`.
+
+## Configuration (management or combined server)
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NB_TRAFFIC_EVENTS_URL` | unset, feature off | URL peers dial, for example `https://netbird.example.com`. `https` uses TLS. The path is ignored |
+| `NB_TRAFFIC_EVENTS_SECRET` | unset, feature off | HMAC key for flow tokens, at least 32 characters |
+| `NB_TRAFFIC_EVENTS_INTERVAL` | `1m` | Client aggregation window |
+| `NB_TRAFFIC_EVENTS_DNS_COLLECTION` | `false` | Also log DNS traffic to the NetBird resolver |
+| `NB_TRAFFIC_EVENTS_EXIT_NODE_COLLECTION` | `false` | Also log traffic through exit nodes |
+| `NB_TRAFFIC_EVENTS_STORE_ENGINE` | `sqlite` | `sqlite` or `postgres` |
+| `NB_TRAFFIC_EVENTS_SQLITE_FILE` | `traffic_events.db` | Relative to the data directory |
+| `NB_TRAFFIC_EVENTS_POSTGRES_DSN` | | Required for `postgres` |
+| `NB_TRAFFIC_EVENTS_RETENTION` | `48h` | See retention |
+| `NB_TRAFFIC_EVENTS_MAX_RETENTION` | `168h` | See retention |
+| `NB_TRAFFIC_EVENTS_EXPORT_DIR` | unset, no export | NDJSON output directory |
+| `NB_TRAFFIC_EVENTS_EXPORT_FILE_MAX_MB` | `100` | Rotate a file at this size |
+| `NB_TRAFFIC_EVENTS_EXPORT_RETENTION` | `168h` | Delete rotated files older than this |
+
+The feature is on only when both `URL` and `SECRET` are set. A malformed value
+stops management from starting, rather than silently disabling the feature.
+
+### Reverse proxy and dashboard
+
+- The proxy in front of management must send `/flow.FlowService/*` to the
+  management gRPC (h2c) upstream, the same as `/management.ManagementService/*`.
+- The stock dashboard shows Traffic Events on self-hosted only when it thinks it
+  is licensed. Set `NETBIRD_LICENSED=true` on the dashboard container. This also
+  shows the other licensed screens (EDR, device approvals, notifications, event
+  streaming); their APIs do not exist here, so those screens stay empty.
+- Turn it on in Settings, Networks, Traffic Events. Requires NetBird client
+  v0.39 or newer.
+
+## Client behaviour to know
+
+- **Memory.** Unacknowledged events are kept in memory with no limit and retried
+  for up to three months (`client/internal/netflow/manager.go`). The receiver
+  must be up whenever collection is enabled, which is why management only
+  enables it when the receiver is configured.
+- **Kernel mode.** Linux in kernel mode reports no DROP events and no rule IDs.
+  Userspace and netstack clients report both.
+- **Bursts.** The client's event queue holds 100 events, and new events are
+  dropped silently when it is full.
+- **Packet counters.** In kernel mode they need the "Traffic Reporting (Kernel)"
+  toggle. Userspace always counts.
+
+## API
+
+`GET /api/events/network-traffic`, following the upstream OpenAPI schema.
+
+- **Paging.** `page` and `page_size` (up to 50000).
+- **Filters.** `user_id`, `reporter_id`, `source_id`, `destination_id`,
+  `protocol`, `type`, `connection_type`, `direction`, `search`, `start_date`,
+  `end_date`.
+- **Order.** Newest first by window start.
+- **Permission.** The same as audit events: events read.
+- **Counts.** `total_records` stops counting at 50000, so a broad query stays
+  fast.
+
+## Scale notes
+
+- One aggregated row per peer, flow tuple and interval. 1000 peers with 50
+  active tuples each comes to about 72M rows a day. Postgres takes that with the
+  batch writer. Daily partitions with partition drops are the next step if
+  retention deletes get slow.
+- The receiver lives inside management, which is single-active. To scale it out
+  later, run it as its own deployment: everything it needs is the store, the
+  secret and the traffic DB, and the token already carries the account and peer.
+
+## Not done yet
+
+- Exporting audit events and proxy access logs to the same NDJSON directory.
+- Direct HTTP sinks for Elastic and Sumo.
+- `/api/integrations/event-streaming` and notification APIs.
