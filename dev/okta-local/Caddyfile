@@ -1,0 +1,16 @@
+{
+	auto_https off
+	servers {
+		protocols h1 h2c
+	}
+}
+
+:80 {
+	@grpc path /signalexchange.SignalExchange/* /management.ManagementService/*
+	reverse_proxy @grpc h2c://netbird-server:80
+
+	@backend path /api/* /oauth2/* /relay* /ws-proxy/*
+	reverse_proxy @backend netbird-server:80
+
+	reverse_proxy dashboard:80
+}

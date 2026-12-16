@@ -18,8 +18,8 @@ accounts per token, the cloud `/api/integrations/okta-scim-idp` management API.
 | Topic | Decision |
 | --- | --- |
 | Scope | Fork-only |
-| Login | Okta OIDC directly; the login `sub` is the Okta user ID (`00u…`) |
-| User identity | NetBird `users.id` = SCIM `externalId` sent by Okta, which must be the Okta user ID |
+| Login | Okta as an identity provider of the embedded Dex (upstream's managed setup); one custom Okta OIDC Web app that also carries SCIM |
+| User identity | NetBird `users.id` = `EncodeDexUserID(externalId, connectorID)`, where `externalId` is the Okta user ID Okta sends |
 | Auth | Dedicated SCIM bearer token, valid only on `/api/scim/v2/*`, bound to one account |
 | Token storage | SHA-256 hash in management config; no database migration |
 | User removal | `active=false` blocks the user; Okta never sends `DELETE /Users` |
@@ -29,6 +29,11 @@ accounts per token, the cloud `/api/integrations/okta-scim-idp` management API.
 
 - `users.id` is the JWT `sub` (`management/server/types/user.go:83`). A user
   created under any other ID becomes a duplicate on first login.
+- With the embedded Dex, that `sub` is `EncodeDexUserID(upstreamID,
+  connectorID)` (`idp/dex/provider.go:597`). The Okta connector keeps Dex's
+  default `userIDKey` (`sub`), so `upstreamID` is the Okta user ID, and
+  `connectorID` is `okta-<xid>`, generated when Okta is added in the dashboard
+  (`management/server/identity_provider.go:286`).
 - Group membership lives on the user: `users.auto_groups` is a JSON list of group
   IDs. Groups hold peer membership only (`group_peers`). A SCIM group's `members`
   is therefore derived from, and written to, users' `AutoGroups`.
@@ -67,6 +72,7 @@ Config (management.json), for example:
   "Enabled": true,
   "AccountID": "<account id>",
   "InitiatorUserID": "<admin service user id>",
+  "ConnectorID": "okta-<xid>",
   "TokenSHA256": "<hex sha256 of the token>"
 }
 ```
@@ -89,8 +95,8 @@ Config (management.json), for example:
 
 | SCIM | NetBird |
 | --- | --- |
-| `id` (returned) | `users.id` = `externalId` |
-| `externalId` | `users.id` (required on create, immutable) |
+| `id` (returned) | `users.id` = `EncodeDexUserID(externalId, ConnectorID)` |
+| `externalId` | input to `users.id` (required on create, immutable), returned unchanged |
 | `userName` | `users.email` (Okta username format must be email) |
 | `emails[primary]` | `users.email` if `userName` is not an email |
 | `name.givenName` + `name.familyName`, or `displayName` | `users.name` |
@@ -122,6 +128,8 @@ Config (management.json), for example:
   - ID already exists in this account: 409 (`uniqueness`).
   - ID exists in another account: 409, with no detail about the other account.
   - Otherwise create through `SaveOrAddUsers(addIfNotExists=true)`.
+  - `ConnectorID` must name an existing Okta connector of the account at
+    startup, or SCIM refuses to start (fail closed).
 - `PUT /Users/{id}`: full replace of name, email, `active`. This is the main
   update path: custom (App Integration Wizard) apps send *all* updates,
   including deactivate, as PUT.
@@ -171,16 +179,21 @@ Config (management.json), for example:
 
 ## Okta setup
 
-1. Create an app integration: SCIM 2.0, App Integration Wizard.
-2. Base URL `https://<management>/api/scim/v2`, unique identifier `userName`,
-   auth "HTTP Header" with `Bearer <token>`.
-3. Enable Create Users, Update User Attributes, Deactivate Users, Push Groups.
-4. Username format: Email.
-5. Before rollout, provision one test user and confirm the `externalId` NetBird
-   received (visible as the user ID in the dashboard) equals the user's Okta ID
-   in the Okta admin console. If it does not, map `externalId` to the Okta user
-   ID in the app's attribute mappings and repeat. Do not roll out until it
-   matches.
+The official Okta catalog "NetBird" app cannot be used: its SCIM base URL is
+hardcoded to NetBird's cloud. Instead, one custom app does both login and SCIM:
+
+1. Create App Integration > OIDC > Web Application (Authorization Code), with
+   sign-in redirect `https://<netbird>/oauth2/callback`. Add it in NetBird as an
+   Okta identity provider; note the connector ID for `ConnectorID`.
+2. General > Provisioning: SCIM. Base URL `https://<netbird>/api/scim/v2`,
+   unique identifier `userName`, auth "HTTP Header" with `Bearer <token>`.
+3. To App: enable Create Users, Update User Attributes, Deactivate Users.
+   Push Groups for the groups NetBird should see.
+4. Application username format: Email.
+5. Before rollout, provision one test user who has never logged in, then log in
+   as them. NetBird must show one user, not two. A duplicate means `externalId`
+   is not the Okta user ID: map it in the app's attribute mappings and repeat.
+   Do not roll out until it matches.
 
 ## Concurrency
 
@@ -211,7 +224,7 @@ Three PRs inside the fork, each building and testing on its own:
 
 ## Open questions
 
-- Whether Okta sends the Okta user ID in `externalId` by default for this app;
-  settled by the test-user step above.
+- Whether Okta sends the Okta user ID in `externalId` by default for a custom
+  app; settled by the test-user step above.
 - Whether `members` pushed for users not yet assigned to the app occurs in
   practice; the 400 behaviour can be relaxed to skip with a warning if it does.
