@@ -372,6 +372,57 @@ Two models exist; this deployment starts with the first.
 - Good direct connectivity (UDP allowed, STUN reachable) keeps most traffic P2P
   and off the relays.
 
+## Reference: what NetBird Cloud does
+
+Observed from `netbird status -d` on a client (v0.85.1) connected to NetBird
+Cloud. These are hints about a working deployment, not documented behaviour.
+
+```text
+Management: Connected to https://api.netbird.io:443
+Signal: Connected to https://signal.netbird.io:443
+Relays:
+  [stun:stun.netbird.io:443] is Available
+  [stun:stun.netbird.io:5555] is Available
+  [turns:turn.netbird.io:443?transport=tcp] is Available
+  [rels://streamline-fi-hel1-2.relay.netbird.io:443] is Available via ws
+  [rels://streamline-vl-icn-1.relay.netbird.io:443] is Available via ws
+  [rels://streamline-us-nyc1-1.relay.netbird.io:443] is Available via ws
+  [rels://streamline-fi-hel1-0.relay.netbird.io:443] is Available via ws
+  [rels://streamline-es-mad1-0.relay.netbird.io:443] is Available via ws
+  [rels://streamline-us-sjo1-0.relay.netbird.io:443] is Available via ws
+  [rels://streamline-us-sjo1-1.relay.netbird.io:443] is Available via ws
+```
+
+What it confirms or suggests:
+
+- **One host name per relay instance**, named
+  `<prefix>-<country>-<city><n>-<index>.relay.<domain>`, with indexes up to at
+  least 2 per location. This matches the unique-address rule above, and the
+  StatefulSet naming here (`relay-eu-0`) can follow the same pattern, such as
+  `relay-be-bru1-0` for a location-specific name.
+- **Exactly 7 relays per client**, mixed across continents (Helsinki, Madrid,
+  New York, San Jose, Seoul). That equals the client's 7 concurrent connection
+  attempts (`picker.go:17`). The open-source management sends every peer the same
+  full list (`token_mgr.go`: `Urls: m.relayCfg.Addresses`), so the cloud likely
+  selects a per-client subset. Here, keeping the total list at 7 or fewer gets
+  the same effect without code.
+- **Several instances per city** (Helsinki 0 and 2, San Jose 0 and 1), so the
+  same two-per-region redundancy used here.
+- **"Available via ws"**: these clients reached the relays over WebSocket. QUIC
+  is either not offered or not chosen by those relays; WebSocket over TCP 443 is
+  the transport that always works through firewalls. QUIC stays worth offering,
+  but do not depend on it.
+- **STUN on TCP-friendly ports 443 and 5555 as well as 3478**: UDP 3478 is often
+  blocked in corporate networks, so offering STUN on extra UDP ports raises the
+  share of direct (P2P) connections. The embedded STUN accepts several ports
+  (`NB_STUN_PORTS=3478,5555`); UDP 443 is taken by QUIC on the relay pods, so a
+  separate STUN service would be needed to also use UDP 443.
+- **TURN over TCP 443 is still listed** (`turns:`), for older clients without the
+  NetBird relay. Current clients do not need it; skip coturn unless old clients
+  must be supported.
+- **Separate host names for management (`api.`) and Signal (`signal.`)**, so
+  each can sit behind its own load balancer and scale or fail over on its own.
+
 ## Related limits
 
 - Signal does not scale horizontally in this codebase: its cross-instance
