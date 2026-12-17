@@ -8,8 +8,9 @@ RELAY_DOMAIN="relay.example.com"      # relays get <name>.${RELAY_DOMAIN}
 
 # The fork's server image tag. ./deploy.sh image builds and pushes it.
 SERVER_TAG="v0.85.0-fork1"
-# Upstream images. Keep the relay at the version the fork is based on.
-DASHBOARD_IMAGE="netbirdio/dashboard:latest"
+# Upstream images, pinned so a recreated VM never upgrades by surprise.
+# Keep the relay at the version the fork is based on.
+DASHBOARD_IMAGE="netbirdio/dashboard:v2.102.1"   # pinned: the licensed stubs match this build
 RELAY_IMAGE="netbirdio/relay:0.85.0"
 
 CORE_MACHINE="e2-standard-4"

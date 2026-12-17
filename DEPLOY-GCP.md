@@ -103,12 +103,19 @@ zone failover. Test those before relying on them; see
 | Failure | What happens | Time |
 | --- | --- | --- |
 | Server process crashes | Docker restarts it | ~10-20 s |
-| Server hangs, or the VM dies | Autohealing (3 failed checks 10 s apart) recreates the VM | ~1-2 min, plus up to 300 s grace on a fresh VM |
+| Server hangs, or the VM dies | Autohealing (3 failed checks 10 s apart) recreates the VM, which installs Docker and pulls both images | ~3-4 min, estimated until measured |
 | Zone outage | **Not guaranteed to fail over by itself.** See below | Manual: ~5 min |
 | Cloud SQL primary zone fails | Cloud SQL switches to its standby | ~1 min |
 
 During any of these, existing tunnels keep working. Logins, policy changes and
 new peers wait until management is back.
+
+To bring VM recovery down to about 1-2 minutes, bake a VM image with Docker
+and both container images already in it, and use it in the template.
+
+The health check (`/api/instance`) answers from memory and never queries the
+database, so it checks liveness only. A Cloud SQL failover does not make
+autohealing recreate the VM.
 
 **Zone outages.** Google documents automatic cross-zone recovery for regional
 groups with several VMs. It does not say a group of size 1 recreates its VM in
@@ -116,14 +123,17 @@ another zone when that zone fails. Plan for a manual step:
 
 1. Confirm the old VM is gone or stopped. Never start a second management
    while the first can still reach the database.
-2. Terraform: drop the failed zone from `core_zones` and apply. The group is
-   recreated with a VM in a healthy zone; the load balancer follows.
-   gcloud: delete the instance (`gcloud compute instance-groups managed
-   delete-instances netbird-core --region <region> --instances <name>`); if no
-   replacement comes up, delete the group and run `./deploy.sh core lb`
-   with `CORE_ZONES` limited to healthy zones.
+2. Delete the instance and let the group pick a zone for the replacement:
+   `gcloud compute instance-groups managed delete-instances netbird-core
+   --region <region> --instances <name>`. If the group keeps trying the failed
+   zone, resize it to 0 and back to 1.
 
-Test it with Google's zonal outage simulation for regional MIGs before go-live.
+This procedure is untested. Removing the failed zone from `core_zones` in
+Terraform forces a new group, which fails while the backend services still
+point at the old one, so do not use that in an emergency. Google's "simulate a
+zonal outage" guide only restarts an application inside the VMs and does not
+exercise the group, so it cannot test this either. Rehearse by deleting the VM
+in a test project and watching where the replacement lands.
 
 **Never two at once.** The group is size 1, proactive redistribution is off,
 and updates replace delete-first (`max_surge 0`, replacement method
@@ -143,11 +153,12 @@ not a rolling deploy. Do not change these settings.
   | `/api/*` (incl. SCIM), `/oauth2/*`, `/ws-proxy/*` | `netbird-api` | HTTPS | 3600 s |
   | everything else | `netbird-dashboard` | HTTP | 30 s |
 
-- **Long-lived gRPC streams.** On the global load balancer a bidirectional
-  stream stays open as long as data passes at least once per backend timeout;
-  86400 s is the maximum. Google does not promise a connection lasts that long
-  (edge maintenance restarts it), so clients reconnect now and then. They
-  already do this cleanly.
+- **Long-lived gRPC streams.** Management's `Sync` is a server stream: the load
+  balancer ends it at the backend timeout (86400 s, the maximum), so every peer
+  reconnects at least once a day. Bidirectional streams such as Signal stay
+  open as long as data passes at least once per timeout. Google also does not
+  promise a connection lasts that long (edge maintenance restarts it). Clients
+  reconnect cleanly either way.
 - **WebSockets** (`/ws-proxy`, the dashboard's browser SSH/RDP) are closed after
   24 hours, or after the backend timeout when idle.
 - The load balancer keeps backend connections for 600 s. The server never
@@ -168,8 +179,9 @@ Each relay is a VM with a static IP, running `netbirdio/relay` with
   first boots**, or reboot it after the record exists.
 - STUN on UDP 3478. The first relay (by name) in each region is listed as that
   region's STUN server.
-- Open to the world: TCP 443, UDP 443 (QUIC), UDP 3478. Health and metrics are
-  bound to localhost.
+- Open to the world: TCP 443, UDP 443 (QUIC), UDP 3478. Health is bound to
+  localhost; metrics listen on 9090 on every interface, so the firewall is
+  what keeps them private. Never open 9090.
 - Shared secret from Secret Manager (`netbird-relay-auth-secret`), the same one
   the core hands out tokens with.
 
@@ -177,7 +189,8 @@ The startup script reruns on every boot, so a new image or a rotated secret
 needs only a reboot (`gcloud compute instances reset <name> --zone <zone>`).
 
 **Relays outside GCP.** A relay needs no database and no GCP service. On AWS or
-any Linux host with Docker, run `deploy/gcp/vm/relay-startup.sh` with
+any Linux host with Docker, run `deploy/gcp/vm/relay-startup.sh` (Debian or Ubuntu, or a host with Docker
+installed) with
 `NB_RELAY_HOST`, `NB_RELAY_IMAGE` and `NB_RELAY_AUTH_SECRET` set (and optionally
 `NB_RELAY_LE_EMAIL`), give it a static public IP, open the same three ports,
 and add its URL to the relay list. See [RELAYS.md](RELAYS.md) for adding and
@@ -275,7 +288,7 @@ test project, but it cannot update or remove anything.
 - [ ] A peer stays connected for a day through the load balancer without
       repeated reconnects in its log.
 - [ ] Recreate the core VM (delete it) and time the recovery.
-- [ ] Run Google's zonal outage simulation and the manual zone failover.
+- [ ] Rehearse the manual zone failover in a test project.
 - [ ] Trigger a Cloud SQL failover and confirm the server reconnects.
 - [ ] Block UDP between two test peers in different regions and confirm they
       connect through relays.

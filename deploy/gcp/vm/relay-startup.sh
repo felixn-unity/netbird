@@ -5,7 +5,8 @@
 # Runs on every boot and recreates the container, which picks up a rotated
 # secret or a new image.
 #
-# Works on any Linux VM with Docker. Outside GCP, set the NB_RELAY_* variables
+# Works on Debian or Ubuntu (it installs Docker with apt when missing), or any
+# host with Docker already installed. Outside GCP, set the NB_RELAY_* variables
 # in the environment instead of instance metadata (see DEPLOY-GCP.md).
 set -euo pipefail
 

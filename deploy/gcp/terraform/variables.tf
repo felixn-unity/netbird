@@ -31,9 +31,9 @@ variable "server_image" {
 }
 
 variable "dashboard_image" {
-  description = "Dashboard image."
+  description = "Dashboard image. Pinned: a recreated VM must not upgrade it by surprise, and the licensed stubs match this build."
   type        = string
-  default     = "netbirdio/dashboard:latest"
+  default     = "netbirdio/dashboard:v2.102.1"
 }
 
 variable "relay_image" {
