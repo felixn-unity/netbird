@@ -33,7 +33,8 @@ The order to follow when going live. Each step links to the details.
 
 **Steps**
 
-1. Create the Terraform state bucket (commands in
+1. Create the Terraform state bucket, or a Terraform Enterprise workspace
+   ([With Terraform Enterprise](#with-terraform-enterprise)) (commands in
    `deploy/gcp/terraform/backend.tf.example`), readable only by deployers.
 2. Run the load test and the test-project rehearsal from
    [Before go-live](#before-go-live) in a separate project first.
@@ -213,6 +214,38 @@ not a rolling deploy. Do not change these settings.
   Every request is still handled in the core region. Traffic between peers
   never passes through it.
 
+## Network exposure
+
+Everything open to `0.0.0.0/0`:
+
+| Target | Port | Why |
+| --- | --- | --- |
+| Load balancer IP | TCP 443 | Management and Signal gRPC, REST API and SCIM, OIDC, dashboard, browser SSH/RDP WebSocket |
+| Load balancer IP | TCP 80 | Redirect to https only. Can be dropped. |
+| Each relay's static IP | TCP 443 | Relay over WebSocket with TLS, and the Let's Encrypt TLS-ALPN challenge |
+| Each relay's static IP | UDP 443 | Relay over QUIC |
+| Each relay's static IP | UDP 3478 | STUN |
+
+The load balancer ports are not firewall rules: Google's edge accepts only the
+forwarding rules' ports. The relay rule is `netbird-relay` in the firewall.
+
+Not open to the world:
+
+| Target | Port | Source |
+| --- | --- | --- |
+| Core VM (no public IP) | TCP 443, 8080 | Google load balancer and health check ranges `130.211.0.0/22`, `35.191.0.0/16` |
+| Core and relay VMs | TCP 22 | IAP only, `35.235.240.0/20` |
+| Cloud SQL | TCP 5432 | Private IP, inside the VPC |
+| Relay metrics | TCP 9090 | Nothing. Listens on all interfaces, so never open it. |
+
+Outbound: the core VM reaches Okta, the container registries and event
+streaming endpoints on TCP 443 through Cloud NAT. Relays use their own public
+IPs for Let's Encrypt and image pulls.
+
+Peers need nothing inbound on the platform. Direct tunnels between peers use
+the clients' own UDP port (51820 by default) and NAT traversal; where that
+fails, traffic goes through the relays above.
+
 ## Relays
 
 Each relay is a VM with a static IP, running `netbirdio/relay` with
@@ -336,6 +369,27 @@ delete-first.
 Terraform generates the secrets and keeps them in its state, so the state
 bucket must be readable only by the people who deploy. `datastore-enc-key`
 encrypts data in the database: never let it change once data exists.
+
+### With Terraform Enterprise
+
+The same configuration runs as a Terraform Enterprise workspace:
+
+- Use the `cloud` block in `backend.tf.example` instead of the GCS backend.
+  Skip step 1 of the runbook (the state bucket).
+- **State holds the secrets** (database password, datastore encryption key,
+  relay secret, SCIM token). Limit state read access in the workspace to the
+  people who deploy, and never let `datastore-enc-key` change once there is
+  data.
+- GCP credentials: prefer dynamic provider credentials (workload identity
+  federation, `TFC_GCP_PROVIDER_AUTH=true` with
+  `TFC_GCP_RUN_SERVICE_ACCOUNT_EMAIL` and `TFC_GCP_WORKLOAD_PROVIDER_NAME` as
+  workspace environment variables) over a stored service account key. The
+  service account needs Owner on the project, or the equivalent admin roles.
+- Set the values from `terraform.tfvars.example` as workspace variables.
+- The image build (step 2 above) is not a Terraform step: run it from a
+  workstation or CI, then the targeted apply for the registry
+  (`-target=google_artifact_registry_repository.netbird`, from the CLI or as a
+  targeted run) comes before it, and the full apply after.
 
 ## Deploying with gcloud
 

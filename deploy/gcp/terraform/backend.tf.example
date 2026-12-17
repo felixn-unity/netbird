@@ -9,3 +9,17 @@ terraform {
     prefix = "netbird"
   }
 }
+
+# With Terraform Enterprise, use this instead of the gcs backend above. The
+# workspace holds the state, and with it the generated secrets: limit who can
+# read state in that workspace.
+#
+# terraform {
+#   cloud {
+#     hostname     = "tfe.example.com"
+#     organization = "<organization>"
+#     workspaces {
+#       name = "netbird-prod"
+#     }
+#   }
+# }
