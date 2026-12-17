@@ -53,12 +53,14 @@ services:
 
   # Optional test peers: docker compose --profile clients up -d
   # Each client shares the network namespace of a forwarder that maps
-  # localhost:8091 to Caddy, so the URLs management hands out work unchanged.
+  # localhost:8091 to the server, so the URLs management hands out work
+  # unchanged. The forwarder skips Caddy, which resets long-lived gRPC streams
+  # about every 60s in this stack.
   fwd-a: &forwarder
     image: alpine/socat:latest
     profiles: [clients]
-    command: ["tcp-listen:8091,fork,reuseaddr", "tcp-connect:caddy:80"]
-    depends_on: [caddy]
+    command: ["tcp-listen:8091,fork,reuseaddr", "tcp-connect:netbird-server:80"]
+    depends_on: [netbird-server]
   fwd-b: *forwarder
 
   client-a: &client
@@ -72,7 +74,11 @@ services:
       - NB_MANAGEMENT_URL=http://localhost:8091
       - NB_HOSTNAME=test-client-a
       - NB_WG_KERNEL_DISABLED=true
+      # Without this the client filters with iptables and reports no flows.
+      - NB_FORCE_USERSPACE_FIREWALL=true
       - NB_LOG_LEVEL=info
+    volumes:
+      - client-a-state:/var/lib/netbird
     depends_on: [fwd-a]
   client-b:
     <<: *client
@@ -82,5 +88,13 @@ services:
       - NB_MANAGEMENT_URL=http://localhost:8091
       - NB_HOSTNAME=test-client-b
       - NB_WG_KERNEL_DISABLED=true
+      # Without this the client filters with iptables and reports no flows.
+      - NB_FORCE_USERSPACE_FIREWALL=true
       - NB_LOG_LEVEL=info
+    volumes:
+      - client-b-state:/var/lib/netbird
     depends_on: [fwd-b]
+
+volumes:
+  client-a-state:
+  client-b-state:

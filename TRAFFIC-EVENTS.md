@@ -46,7 +46,11 @@ missing.
 - **Settings.** The dashboard toggles (enable, packet counters, limit to groups)
   are stored in their own table, `traffic_event_settings`, in the main store.
   The account settings table is untouched. No groups means all peers, matching
-  the dashboard text. Changing them pushes new config to the peers.
+  the dashboard text. Changing them pushes new config to the connected peers
+  of the account straight away, through the token refresh push: a network-map
+  push carries no `NetbirdConfig`, and a partial one would drop the Signal
+  token. A peer that joins or leaves a selected group picks the change up at
+  its next token refresh or reconnect.
 - **Per-peer config.** A fork wrapper around `ExtendNetBirdConfig` adds
   `FlowConfig` at all three places management sends `NetbirdConfig`: sync,
   envelope sync and token refresh. A peer gets `enabled=true` only when the
@@ -54,7 +58,8 @@ missing.
   one of the groups. A misconfigured receiver must not switch collection on,
   because the client keeps unacknowledged events in memory with no limit.
 - **Token.** `base64url(payload).base64url(HMAC-SHA256(secret, payload))`, with
-  the payload holding the account ID, peer ID and expiry. The expiry is rounded
+  the payload holding the peer ID and expiry. The receiver looks the account up
+  from the peer, so a deleted peer's token stops working. The expiry is rounded
   to a day and set seven days out, so the token only changes once a day and a
   network-map update does not reconnect every flow stream.
 
@@ -83,7 +88,10 @@ resources and routes is cached for 30 seconds.
 - **Other IPs** use the resource ID the client attached. That ID is the route ID
   before `:`, which is the network resource ID for resources. It resolves to a
   host, subnet or domain resource, or to a classic route.
-- **Rule ID** resolves to the policy name.
+- **Rule ID** resolves to the policy name. Clients send the policy's public ID
+  from the network map; it is stored as the internal ID so the dashboard can
+  link it. Resources and routes resolve by either ID too. Only inbound rows
+  carry a rule ID, because the client checks ACLs on inbound traffic.
 - **User** is the owner of the source peer, falling back to the destination
   peer.
 - **Connection type** is `ROUTED` when either side is a resource or route, and
@@ -166,7 +174,10 @@ stops management from starting, rather than silently disabling the feature.
 - The stock dashboard shows Traffic Events on self-hosted only when it thinks it
   is licensed. Set `NETBIRD_LICENSED=true` on the dashboard container. This also
   shows the other licensed screens (EDR, device approvals, notifications, event
-  streaming); their APIs do not exist here, so those screens stay empty.
+  streaming). Their APIs do not exist here, so management answers the GETs the
+  dashboard makes on load with empty lists
+  (`management/internals/server/licensed_stubs.go`) instead of 404 toasts.
+  Those screens stay empty and cannot save.
 - Turn it on in Settings, Networks, Traffic Events. Requires NetBird client
   v0.39 or newer.
 
@@ -178,6 +189,16 @@ stops management from starting, rather than silently disabling the feature.
   enables it when the receiver is configured.
 - **Kernel mode.** Linux in kernel mode reports no DROP events and no rule IDs.
   Userspace and netstack clients report both.
+- **Linux userspace mode reports nothing by default.** When iptables or
+  nftables is available, a userspace Linux client filters with the native
+  firewall and installs a hooks-only userspace filter, and conntrack is only
+  read in kernel mode. Such a client opens the flow stream but never sends an
+  event. Set `NB_FORCE_USERSPACE_FIREWALL=true` on those clients (containers,
+  hosts without the kernel module, `NB_WG_KERNEL_DISABLED=true`). macOS and
+  Windows clients are not affected.
+- **Noise.** Multicast and link-local traffic the host sends over the interface
+  (SSDP to `239.255.255.250`, IPv6 router solicitations to `ff02::2`) shows up
+  as rows with an IP and no name.
 - **Bursts.** The client's event queue holds 100 events, and new events are
   dropped silently when it is full.
 - **Packet counters.** In kernel mode they need the "Traffic Reporting (Kernel)"
@@ -213,10 +234,20 @@ routes `/flow.FlowService/*`, the dashboard runs with `NETBIRD_LICENSED=true`,
 and NDJSON lands in `dev/okta-local/data/export`. Two disposable test peers
 run with `docker compose --profile clients up -d` once `CLIENT_SETUP_KEY` is
 set in `.env`. They share a forwarder's network namespace so the
-`localhost:8091` URLs management hands out reach Caddy.
+`localhost:8091` URLs management hands out reach the server, run with
+`NB_FORCE_USERSPACE_FIREWALL=true` (see above), and keep their state in named
+volumes so a recreate does not register a new peer.
+
+The forwarders skip Caddy. Through Caddy every long-lived gRPC stream (Sync,
+Job, Signal, flow events) is reset about every 60 seconds with
+`RST_STREAM INTERNAL_ERROR` and Caddy logging `reading: i/o timeout`. Raising
+Caddy's server and transport timeouts did not help, and the cause is still
+open. Clients reconnect and resend unacknowledged events, so nothing is lost,
+but a production proxy must be checked for the same behaviour.
 
 ## Not done yet
 
 - Exporting audit events and proxy access logs to the same NDJSON directory.
 - Direct HTTP sinks for Elastic and Sumo.
-- `/api/integrations/event-streaming` and notification APIs.
+- `/api/integrations/event-streaming` and notification APIs (stubbed with
+  empty GET responses only).
