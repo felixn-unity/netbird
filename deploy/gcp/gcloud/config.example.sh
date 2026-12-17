@@ -35,3 +35,15 @@ RELAY_LE_EMAIL=""
 # false when a central firewall repository owns the rules; ./deploy.sh sas
 # prints the service accounts they target.
 MANAGE_FIREWALL=true
+
+# SSH. Every session also needs OS Login: only SSH_ADMINS members (and project
+# Owners) get in,
+# whatever the source address.
+#   SSH_VIA_IAP: allow Google's IAP proxy (35.235.240.0/20) to port 22 on all
+#     VMs. The only way to reach the core VM, which has no public IP.
+#   SSH_ALLOWED_RANGES: comma-separated public ranges allowed straight to the
+#     relays' port 22, e.g. office or VPN egress IPs. Empty means none.
+#   SSH_ADMINS: comma-separated IAM members, e.g. group:netbird-admins@example.com
+SSH_VIA_IAP=true
+SSH_ALLOWED_RANGES=""
+SSH_ADMINS=""

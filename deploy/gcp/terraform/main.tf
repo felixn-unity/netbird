@@ -72,3 +72,15 @@ resource "google_artifact_registry_repository_iam_member" "core_reader" {
   role       = "roles/artifactregistry.reader"
   member     = "serviceAccount:${google_service_account.core.email}"
 }
+
+# SSH needs IAP tunnel access (or an allowlisted range) and OS Login; only
+# these members get in.
+resource "google_project_iam_member" "ssh_admins" {
+  for_each = {
+    for pair in setproduct(var.ssh_admins, ["roles/iap.tunnelResourceAccessor", "roles/compute.osAdminLogin", "roles/compute.viewer"]) :
+    "${pair[0]}-${pair[1]}" => pair
+  }
+  project = var.project
+  role    = each.value[1]
+  member  = each.value[0]
+}

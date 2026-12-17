@@ -5,6 +5,8 @@
 #   ./deploy.sh <step> [...]     one or more steps
 #   ./deploy.sh roll-core        replace the core VM (new image or config)
 #   ./deploy.sh sas              print the VM service accounts, for firewall rules
+#   ./deploy.sh ssh-access       grant SSH_ADMINS SSH access (part of all)
+#   ./deploy.sh monitoring       uptime checks, once DNS and certificates work
 #
 # Steps skip resources that already exist, so a rerun continues where a
 # failed run stopped. They do not update existing resources: change those
@@ -23,6 +25,9 @@ readonly VM_DIR=../vm
 readonly NET=netbird
 readonly CORE_SA="netbird-core@${PROJECT}.iam.gserviceaccount.com"
 readonly MANAGE_FIREWALL="${MANAGE_FIREWALL:-true}"
+readonly SSH_VIA_IAP="${SSH_VIA_IAP:-true}"
+readonly SSH_ALLOWED_RANGES="${SSH_ALLOWED_RANGES:-}"
+readonly SSH_ADMINS="${SSH_ADMINS:-}"
 readonly REGISTRY="${REGION}-docker.pkg.dev/${PROJECT}/netbird"
 readonly SERVER_IMAGE="${REGISTRY}/server:${SERVER_TAG}"
 readonly SQL_INSTANCE=netbird-pg
@@ -112,14 +117,79 @@ step_firewall() {
         gc compute firewall-rules create netbird-allow-lb --network "$NET" \
             --direction INGRESS --source-ranges "$LB_RANGES" \
             --target-service-accounts "$CORE_SA" --allow tcp:443,tcp:8080
-    have compute firewall-rules describe netbird-allow-iap-ssh ||
-        gc compute firewall-rules create netbird-allow-iap-ssh --network "$NET" \
-            --direction INGRESS --source-ranges "$IAP_RANGE" \
-            --target-service-accounts "${CORE_SA},${relays}" --allow tcp:22
+    # IAP: Google's TCP forwarding proxy. Every SSH session is authenticated
+    # as a Google identity and authorized by IAM (step ssh-access).
+    if [ "$SSH_VIA_IAP" = true ]; then
+        have compute firewall-rules describe netbird-allow-iap-ssh ||
+            gc compute firewall-rules create netbird-allow-iap-ssh --network "$NET" \
+                --direction INGRESS --source-ranges "$IAP_RANGE" \
+                --target-service-accounts "${CORE_SA},${relays}" --allow tcp:22
+    fi
+    # Direct SSH to the relays' public IPs, from allowlisted ranges only. The
+    # core VM has no public IP, so it is reachable through IAP only.
+    if [ -n "$SSH_ALLOWED_RANGES" ]; then
+        have compute firewall-rules describe netbird-allow-ssh ||
+            gc compute firewall-rules create netbird-allow-ssh --network "$NET" \
+                --direction INGRESS --source-ranges "$SSH_ALLOWED_RANGES" \
+                --target-service-accounts "$relays" --allow tcp:22
+    fi
     have compute firewall-rules describe netbird-allow-relay ||
         gc compute firewall-rules create netbird-allow-relay --network "$NET" \
             --direction INGRESS --source-ranges 0.0.0.0/0 \
             --target-service-accounts "$relays" --allow tcp:443,udp:443,udp:3478
+}
+
+check_ssh_ranges() {
+    local r
+    for r in ${SSH_ALLOWED_RANGES//,/ }; do
+        case "$r" in
+        0.0.0.0/0 | ::/0 | */0)
+            echo "SSH_ALLOWED_RANGES must not include $r: list specific ranges" >&2
+            exit 2
+            ;;
+        esac
+    done
+}
+
+# ssh-access lets the SSH_ADMINS members open SSH sessions: IAP tunnel access
+# and OS Login with sudo. Nobody else can, even from an allowlisted range.
+step_ssh_access() {
+    log "SSH access"
+    if [ -z "$SSH_ADMINS" ]; then
+        echo "SSH_ADMINS is empty: no one is granted SSH access"
+        return
+    fi
+    local member role
+    for member in ${SSH_ADMINS//,/ }; do
+        for role in roles/iap.tunnelResourceAccessor roles/compute.osAdminLogin \
+            roles/compute.viewer; do
+            gc projects add-iam-policy-binding "$PROJECT" --member "$member" \
+                --role "$role" --condition None >/dev/null
+        done
+    done
+}
+
+# monitoring creates uptime checks. Run it after the DNS records exist and
+# the certificates are issued; add alert policies in Cloud Monitoring.
+step_monitoring() {
+    log "uptime checks"
+    uptime_check netbird-api --protocol https --path /api/instance --period 1 \
+        --status-codes 200 --resource-labels "host=${DOMAIN},project_id=${PROJECT}"
+    local name
+    for name in $(relay_names); do
+        uptime_check "netbird-${name}" --protocol tcp --port 443 --period 5 \
+            --resource-labels "host=${name}.${RELAY_DOMAIN},project_id=${PROJECT}"
+    done
+}
+
+uptime_check() {
+    local name="$1"
+    shift
+    if [ -n "$(gc monitoring uptime list-configs --filter "displayName=${name}" --format 'value(name)')" ]; then
+        return
+    fi
+    gc monitoring uptime create "$name" --resource-type uptime-url "$@" >/dev/null
+    echo "created $name"
 }
 
 step_sas() {
@@ -384,14 +454,16 @@ step_dns() {
 
 run_step() {
     case "$1" in
-    apis | iam | network | firewall | sas | secrets | sql | registry | image | core | lb | relays | dns)
+    apis | iam | network | firewall | sas | secrets | sql | registry | image | core | lb | relays | dns | monitoring)
         "step_$1"
         ;;
+    ssh-access) step_ssh_access ;;
     roll-core) step_roll_core ;;
     all)
         for s in apis iam network secrets sql registry image core lb relays dns; do
             "step_$s"
         done
+        step_ssh_access
         ;;
     *)
         echo "unknown step: $1" >&2
@@ -400,6 +472,7 @@ run_step() {
     esac
 }
 
+check_ssh_ranges
 [ $# -gt 0 ] || set -- all
 for s in "$@"; do
     run_step "$s"

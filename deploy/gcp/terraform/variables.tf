@@ -101,3 +101,26 @@ variable "manage_firewall" {
   type        = bool
   default     = true
 }
+
+variable "ssh_via_iap" {
+  description = "Allow Google's IAP proxy (35.235.240.0/20) to port 22 on all VMs. The only way to reach the core VM."
+  type        = bool
+  default     = true
+}
+
+variable "ssh_allowed_ranges" {
+  description = "Public ranges allowed straight to the relays' port 22, e.g. office or VPN egress IPs."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for r in var.ssh_allowed_ranges : !endswith(r, "/0")])
+    error_message = "List specific ranges; SSH must not be open to the internet."
+  }
+}
+
+variable "ssh_admins" {
+  description = "IAM members allowed to SSH, e.g. group:netbird-admins@example.com."
+  type        = list(string)
+  default     = []
+}

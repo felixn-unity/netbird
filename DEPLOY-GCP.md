@@ -38,8 +38,8 @@ The order to follow when going live. Each step links to the details.
    `deploy/gcp/terraform/backend.tf.example`), readable only by deployers.
 2. Run the load test and the test-project rehearsal from
    [Before go-live](#before-go-live) in a separate project first.
-3. [Deploy with Terraform](#deploying-with-terraform-recommended): registry,
-   image, then everything else.
+3. Deploy: [with gcloud](#deploying-with-gcloud) to begin with, or
+   [with Terraform](#deploying-with-terraform-recommended).
 4. Create the DNS records and wait for the managed certificate
    ([After the first deploy](#after-the-first-deploy), step 1).
 5. **Create the owner account at once** (step 2 there). Until it exists,
@@ -262,8 +262,29 @@ accounts, never network tags:
 | Rule | Source | Target | Ports |
 | --- | --- | --- | --- |
 | `netbird-allow-lb` | `130.211.0.0/22`, `35.191.0.0/16` | core | TCP 443, 8080 |
-| `netbird-allow-iap-ssh` | `35.235.240.0/20` | core and every relay | TCP 22 |
+| `netbird-allow-iap-ssh` | `35.235.240.0/20` (IAP) | core and every relay | TCP 22 |
+| `netbird-allow-ssh` (optional) | `SSH_ALLOWED_RANGES` / `ssh_allowed_ranges` | every relay | TCP 22 |
 | `netbird-allow-relay` | `0.0.0.0/0` | every relay | TCP 443, UDP 443, UDP 3478 |
+
+**SSH.** No VM has SSH open to the internet. Two ways in, and both also need
+OS Login, which only `SSH_ADMINS` (`ssh_admins` in Terraform) members and
+project Owners have:
+
+- **IAP** (`35.235.240.0/20`). That range is not a set of users: it is
+  Google's Identity-Aware Proxy, which forwards a TCP connection only after it
+  has authenticated a Google identity and checked that it holds
+  `roles/iap.tunnelResourceAccessor`. The firewall cannot see the user's own
+  address, so IP allowlisting for IAP is done in IAP itself, with an access
+  level (Access Context Manager, by IP range) on the IAP tunnel permission.
+  This is the only way to the core VM, which has no public IP.
+  Use: `gcloud compute ssh <vm> --zone <zone> --tunnel-through-iap`.
+- **Allowlisted ranges, relays only.** `SSH_ALLOWED_RANGES` opens port 22 on the
+  relays' public IPs to the listed ranges, e.g. office or VPN egress addresses.
+  `/0` ranges are refused.
+
+To rely on allowlisted IPs only, set `SSH_VIA_IAP=false`: the relays stay
+reachable from the allowlist, and the core VM is then reachable only from
+inside the VPC.
 
 **When a central firewall repository owns the rules**, set
 `manage_firewall = false` (or `MANAGE_FIREWALL=false` in `config.sh`) and
@@ -278,7 +299,8 @@ raise the three rules there against the service accounts above. Order matters:
    boots before 443 is open fails the Let's Encrypt challenge until it is
    rebooted.
 
-Expect a security review on two of them: `netbird-allow-relay` is open to
+Expect a security review on two of them (the optional SSH rule lists
+specific ranges, so it should not): `netbird-allow-relay` is open to
 `0.0.0.0/0` (justification: relays and STUN must be reachable by every peer
 from any network, and carry only end-to-end encrypted tunnel traffic), and
 `netbird-allow-lb` includes TCP 8080, which is plain HTTP from the load
@@ -440,16 +462,69 @@ The same configuration runs as a Terraform Enterprise workspace:
 
 ## Deploying with gcloud
 
+The starting point: one script, readable top to bottom, no state to manage.
+Run it from the repo checkout on a workstation with `gcloud`, Docker
+(`buildx`) and `openssl`, logged in as a project Owner.
+
 ```bash
 cd deploy/gcp/gcloud
-cp config.example.sh config.sh   # project, region, zones, domains, relays
-./deploy.sh all                  # or step by step: apis iam network secrets sql
-                                 #   registry image core lb relays dns
+cp config.example.sh config.sh     # project, region, zones, domains, relays,
+                                   # sizes, SSH settings, MANAGE_FIREWALL
+gcloud auth login
 ```
 
+If the firewall rules are yours (`MANAGE_FIREWALL=true`), one command builds
+everything:
+
+```bash
+./deploy.sh all       # apis iam network secrets sql registry image core lb
+                      # relays dns, then ssh-access
+```
+
+If a central firewall repository owns them (`MANAGE_FIREWALL=false`), stop
+after the service accounts and raise the rules first (see
+[Service accounts and firewall rules](#service-accounts-and-firewall-rules)):
+
+```bash
+./deploy.sh apis iam sas           # creates and prints the service accounts
+#   ... firewall rules merged and applied centrally ...
+./deploy.sh network secrets sql registry image core lb relays dns ssh-access
+```
+
+Then:
+
+```bash
+#   ... create the DNS records ./deploy.sh dns printed, wait for certificates ...
+./deploy.sh monitoring             # uptime checks for the API and each relay
+```
+
+| Step | Creates |
+| --- | --- |
+| `apis` | Enables the GCP APIs |
+| `iam` | `netbird-core` and one `nb-<relay>` service account per relay, with log and metric writing |
+| `network` | VPC, core subnet, Cloud SQL peering, router and NAT, then `firewall` |
+| `firewall` | The service-account rules, unless `MANAGE_FIREWALL=false` |
+| `sas` | Prints the service accounts, for central firewall rules |
+| `secrets` | Generates every secret in Secret Manager and grants each VM only its own |
+| `sql` | Cloud SQL Postgres (regional), the three databases and the user |
+| `registry`, `image` | Artifact Registry, then builds and pushes the fork's server image for `SERVER_TAG` |
+| `core` | Health check, instance template and the core group |
+| `lb` | Backends, URL map, managed certificate, global IP and forwarding rules |
+| `relays` | Relay subnets, static IPs and VMs |
+| `dns` | Prints the A records to create |
+| `ssh-access` | Grants `SSH_ADMINS` IAP tunnel access and OS Login with sudo |
+| `monitoring` | Uptime checks; run once DNS and certificates work |
+| `roll-core` | Replaces the core VM with a new template (new `SERVER_TAG` or relay list), delete-first |
+
 Steps skip resources that already exist, so rerunning after a failure carries
-on. They do not change existing resources. `./deploy.sh roll-core` replaces the
-core VM with a new template (new image tag or relay list), delete-first.
+on. They never change or delete an existing resource: to change a firewall
+rule, a machine size or a database tier, change it by hand with `gcloud` (or
+delete it and rerun the step), or move to Terraform.
+
+**Moving to Terraform later.** The names match, so the gcloud-built stack can
+be imported resource by resource (`terraform import`), but that is real work
+for around 90 resources. If Terraform is the long-term tool, switch before the
+production deploy, not after.
 
 ## After the first deploy
 
@@ -542,13 +617,13 @@ alert on `event streaming` warnings.
 
 ## gcloud or Terraform
 
-Terraform. The stack is around 90 resources across several regions (network,
-NAT, firewall, Cloud SQL, secrets, health checks, three backend services, URL
-maps, proxies, forwarding rules, the core group, and a VM, IP and subnet per
-relay). Terraform shows what will change before it changes, updates existing
-resources, adds or removes a relay with one line, and tears down cleanly. The
-gcloud script creates the same stack and is handy to read or for a one-off
-test project, but it cannot update or remove anything.
+Start with gcloud: it is the quickest way to a working stack and easy to read.
+Terraform is the better long-term tool. The stack is around 90 resources
+across several regions, and Terraform shows what will change before it
+changes, updates existing resources, adds or removes a relay with one line,
+and tears down cleanly, where the gcloud script only creates. Since importing
+a gcloud-built stack is real work, decide before the production deploy which
+one runs it.
 
 ## Before go-live
 

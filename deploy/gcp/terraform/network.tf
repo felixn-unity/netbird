@@ -73,8 +73,10 @@ resource "google_compute_firewall" "lb" {
   }
 }
 
+# IAP: Google's TCP forwarding proxy. Every SSH session is authenticated as a
+# Google identity and authorized by IAM (var.ssh_admins).
 resource "google_compute_firewall" "iap_ssh" {
-  count                   = var.manage_firewall ? 1 : 0
+  count                   = var.manage_firewall && var.ssh_via_iap ? 1 : 0
   name                    = "netbird-allow-iap-ssh"
   network                 = google_compute_network.netbird.id
   direction               = "INGRESS"
@@ -102,5 +104,21 @@ resource "google_compute_firewall" "relay" {
   allow {
     protocol = "udp"
     ports    = ["443", "3478"]
+  }
+}
+
+# Direct SSH to the relays' public IPs from allowlisted ranges. The core VM
+# has no public IP, so it is reachable through IAP only.
+resource "google_compute_firewall" "ssh" {
+  count                   = var.manage_firewall && length(var.ssh_allowed_ranges) > 0 ? 1 : 0
+  name                    = "netbird-allow-ssh"
+  network                 = google_compute_network.netbird.id
+  direction               = "INGRESS"
+  source_ranges           = var.ssh_allowed_ranges
+  target_service_accounts = [for sa in google_service_account.relay : sa.email]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
   }
 }
