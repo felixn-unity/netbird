@@ -1,0 +1,6 @@
+gcloud/config.sh
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+terraform/backend.tf

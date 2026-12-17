@@ -1,0 +1,30 @@
+# Copy to config.sh and edit. config.sh is gitignored; it holds no secrets.
+
+PROJECT="my-netbird-project"
+REGION="europe-west1"                 # core VM, Cloud SQL, Artifact Registry
+CORE_ZONES="europe-west1-b,europe-west1-c,europe-west1-d"   # zones the core VM may use
+DOMAIN="netbird.example.com"          # dashboard, API, management, Signal, SCIM
+RELAY_DOMAIN="relay.example.com"      # relays get <name>.${RELAY_DOMAIN}
+
+# The fork's server image tag. ./deploy.sh image builds and pushes it.
+SERVER_TAG="v0.85.0-fork1"
+# Upstream images. Keep the relay at the version the fork is based on.
+DASHBOARD_IMAGE="netbirdio/dashboard:latest"
+RELAY_IMAGE="netbirdio/relay:0.85.0"
+
+CORE_MACHINE="e2-standard-4"
+SQL_TIER="db-custom-2-7680"           # 2 vCPU, 7.5 GB
+RELAY_MACHINE="e2-standard-2"
+
+# One entry per relay: name:region:zone. Keep the list at 7 or fewer.
+RELAYS=(
+    "relay-eu-0:europe-west1:europe-west1-b"
+    "relay-eu-1:europe-west1:europe-west1-c"
+    "relay-us-0:us-central1:us-central1-a"
+    "relay-us-1:us-central1:us-central1-b"
+    "relay-ap-0:asia-southeast1:asia-southeast1-a"
+    "relay-ap-1:asia-southeast1:asia-southeast1-b"
+)
+
+# Optional: contact address for Let's Encrypt expiry notices on relays.
+RELAY_LE_EMAIL=""

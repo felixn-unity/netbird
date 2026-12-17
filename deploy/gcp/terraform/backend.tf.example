@@ -1,0 +1,11 @@
+# Copy to backend.tf. Create the bucket first, with uniform access, versioning
+# and access limited to the people who deploy:
+#   gcloud storage buckets create gs://<bucket> --location <region> \
+#     --uniform-bucket-level-access --public-access-prevention
+#   gcloud storage buckets update gs://<bucket> --versioning
+terraform {
+  backend "gcs" {
+    bucket = "<bucket>"
+    prefix = "netbird"
+  }
+}

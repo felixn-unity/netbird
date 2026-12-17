@@ -5,6 +5,11 @@ connect directly always have a nearby, redundant relay. Everything here is read
 from the code in this repository; file references point at the rule each
 decision rests on.
 
+Relays are simpler on plain VMs than on GKE: each VM has its own static IP, so
+there is no load balancer per pod. [DEPLOY-GCP.md](DEPLOY-GCP.md#relays) and
+`deploy/gcp/` set them up that way, on GCP or any other cloud. The GKE layout
+below stays valid if you run on GKE anyway.
+
 ## What a relay does
 
 Peers first try a direct WireGuard® connection (ICE, with STUN for NAT

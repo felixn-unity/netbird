@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars and edit. Holds no secrets.
+project      = "my-netbird-project"
+region       = "europe-west1"
+core_zones   = ["europe-west1-b", "europe-west1-c", "europe-west1-d"]
+domain       = "netbird.example.com"
+relay_domain = "relay.example.com"
+server_image = "europe-west1-docker.pkg.dev/my-netbird-project/netbird/server:v0.85.0-fork1"
