@@ -10,7 +10,8 @@ platform for Elastic, Sumo Logic or a similar log platform.
 | Audit events (`/api/events/audit`) | Yes, activity store | Unchanged |
 | Reverse-proxy access logs (`/api/events/proxy`) | Yes, with retention | Unchanged |
 | Traffic events (`/api/events/network-traffic`) | No, cloud-only | Receiver, local store, API, NDJSON export |
-| Event streaming to a SIEM | No, cloud-only | NDJSON files for any log shipper |
+| Event streaming (Datadog, S3, Firehose, generic HTTP) | No, cloud-only | Audit and traffic events, configured in the dashboard |
+| NDJSON export | No | Traffic events, for any log shipper that tails files |
 
 Upstream already ships the client side. Every agent can collect flows and
 stream them over gRPC (`flow/proto/flow.proto`); only the server side is
@@ -36,7 +37,9 @@ missing.
  management ◀── settings (dashboard toggle, groups) ── traffic_events DB (local spool)
    │                                                         │
    └── GET /api/events/network-traffic ◀──── query ──────────┤
-                                                             ▼ exporter, cursor per sink
+                                                             ▼ cursor per consumer
+          activity store (audit) ──▶ event streaming ──▶ Datadog / S3 / Firehose /
+                                                         generic HTTP (Sumo, Elastic)
                                        NDJSON files ──▶ Filebeat / Elastic Agent /
                                                         Sumo collector / Fluent Bit
 ```
@@ -107,19 +110,29 @@ resources and routes is cached for 30 seconds.
 - **Columns.** One row per reported event, denormalized: IDs plus the names
   resolved at write time, so a query needs no joins.
 - **Indexes.** `(account_id, window_start)` for time-bounded queries,
-  `received_seq` for the exporter, plus the filter columns.
-- **Order.** One writer goroutine commits in order, so `received_seq` grows in
+  `seq` for the NDJSON export, `(account_id, seq)` for event streaming, plus
+  the filter columns.
+- **Order.** One writer goroutine commits in order, so `seq` grows in
   commit order and an exporter cursor never skips a row. This holds because
   management runs one active instance.
 
 ### Retention
 
+The local store is a bounded buffer, not an archive. Event streaming forwards
+from it, and whatever is not shipped before it falls out of the buffer is lost.
+With no streaming integration it simply holds the last day of traffic for the
+dashboard.
+
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `NB_TRAFFIC_EVENTS_RETENTION` | `48h` | Rows older than this are deleted once every exporter has shipped them |
-| `NB_TRAFFIC_EVENTS_MAX_RETENTION` | `168h` | Rows older than this are deleted even if not shipped, with a warning. This bounds disk use while the log platform is down or not yet set up |
+| `NB_TRAFFIC_EVENTS_RETENTION` | `24h` | Rows older than this are deleted |
+| `NB_TRAFFIC_EVENTS_LOCAL_MAX_EVENTS` | `500000` | Only about the newest this many rows are kept |
 
-With no exporter configured, only `NB_TRAFFIC_EVENTS_RETENTION` applies.
+Both apply whether or not a consumer has shipped the rows. When retention drops
+rows an enabled integration or the NDJSON export has not shipped yet, it logs a
+warning naming the consumer and the count. Retention runs every minute. The cap
+is computed from `seq`, so gaps from rejected duplicates make it keep slightly
+fewer rows than the number. `NB_TRAFFIC_EVENTS_MAX_RETENTION` is no longer read.
 
 ### Export (shipping)
 
@@ -139,12 +152,77 @@ With no exporter configured, only `NB_TRAFFIC_EVENTS_RETENTION` applies.
 
 - On GKE, the export directory is a volume shared with a shipper sidecar, or the
   node agent reads it from a `hostPath` or `emptyDir` mount.
-- A direct HTTP sink (Elastic `_bulk`, Sumo HTTP source) can be added later
-  behind the same cursor interface. Each sink keeps its own cursor, so a new
-  sink can start from the oldest row still stored.
+- The NDJSON export is a local option next to event streaming. Prefer event
+  streaming when the platform accepts HTTP; the files are for shippers that
+  tail a directory.
 
 Line format: the API's `NetworkTrafficEvent` plus `account_id`, `@timestamp`
 (window end), `received_at` and `log_type: "traffic"`.
+
+## Event streaming
+
+Settings, Integrations, Event Streaming in the dashboard. The API follows the
+upstream OpenAPI schema (`IntegrationResponse`, `CreateIntegrationRequest`) and
+is served at `/api/integrations/event-streaming`, which the dashboard calls, and
+at `/api/event-streaming`, the path in the spec. Permission module
+`event_streaming`: owners and admins manage, auditors read.
+
+**How it ships.** One shipper per enabled integration reads each source after
+its own cursor, sends a batch, and moves the cursor only when the platform
+accepted it. Delivery is at least once; a failed send is retried with backoff
+up to 5 minutes. Sources:
+
+- **Traffic events** from the local store, when the receiver is configured. A
+  new integration starts at the oldest row still kept, so it drains the buffer.
+- **Audit events** from the activity store. A new integration first ships the
+  last `NB_EVENT_STREAMING_AUDIT_BACKFILL` (default `24h`).
+
+Records are the NDJSON line format above (`log_type` `traffic`) and an audit
+form with `@timestamp`, `log_type: "audit"`, `account_id`, `id`, `activity`,
+`activity_code`, `message`, `initiator_id`, `initiator_name`,
+`initiator_email`, `target_id` and `meta`.
+
+| Platform | What is sent | Batch |
+| --- | --- | --- |
+| Generic HTTP | POST of newline-delimited JSON (`application/x-ndjson` unless a `Content-Type` header is set). With a body template, the template is rendered per record and the results are joined by newlines | 1000 records or 4 MiB, every 2s |
+| Datadog | Logs intake v2, gzipped JSON array, record fields plus `ddsource`, `service`, `ddtags: log_type:<type>`. Only the Datadog intake URLs the dashboard offers are accepted | 1000 entries or 4 MiB, every 2s |
+| Amazon S3 | One gzipped NDJSON object per batch at `<prefix>netbird/<log_type>/YYYY/MM/DD/HH/<integration>-<first>-<last>.ndjson.gz`. The key comes from the batch positions, so a resend overwrites rather than duplicates | 10000 records, every 60s |
+| Amazon Data Firehose | `PutRecordBatch`, one newline-terminated record per event; only the records Firehose reports as failed are retried | 500 records or 3 MiB, every 2s |
+
+- **Sumo Logic**: Generic HTTP to an HTTP Logs source URL; Sumo splits NDJSON
+  into messages.
+- **Elastic**: Generic HTTP to an Elastic Agent or Logstash HTTP input, or to
+  `_bulk` with a body template that emits the action line and the document,
+  `{"create":{}}` then `{{.Event}}` on the next line, plus an
+  `Authorization: ApiKey ...` and `Content-Type: application/x-ndjson` header.
+- **Body template**: Go `text/template`. Fields: `.ID`, `.Timestamp`
+  (`time.Time`), `.Message`, `.InitiatorID`, `.TargetID`, `.Meta`,
+  `.AccountID`, `.LogType`, and `.Event` (the whole record as raw JSON). The
+  text fields come JSON-escaped, so the dashboard's default template, which puts
+  them inside quotes, always produces valid JSON. For traffic events `.Message`
+  is a summary such as `TCP laptop 100.72.0.10:52313 -> db 10.10.0.5:5432
+  (start, end)` and `.Meta` is the whole event.
+
+**Security.**
+
+- Configs are encrypted with the store encryption key (`DataStoreEncryptionKey`,
+  `store.encryptionKey`). Without one, integrations cannot be saved.
+- The API masks API keys, AWS keys and every header value as `****`, keeping
+  `Basic`/`Bearer` so the dashboard recognises the auth type. A value sent back
+  masked keeps the stored secret, which is what the dashboard's toggle does.
+- Generic HTTP must use `https`. `NB_EVENT_STREAMING_ALLOW_HTTP=true` allows
+  plain http for labs.
+- Outbound connections refuse loopback, link-local (including the cloud
+  metadata address `169.254.169.254`) and multicast destinations, ignore proxy
+  variables and follow no redirects. Private ranges stay reachable, for internal
+  collectors.
+- AWS calls use only the keys in the integration, never the host's credential
+  chain, so an integration cannot borrow the GKE workload identity. Firehose is
+  called directly with a SigV4-signed request; no extra AWS module is needed.
+
+**HA.** Shippers run in every management process. Run one active management
+replica, as the rest of this design already assumes, or every event is sent
+once per replica.
 
 ## Configuration (management or combined server)
 
@@ -158,13 +236,17 @@ Line format: the API's `NetworkTrafficEvent` plus `account_id`, `@timestamp`
 | `NB_TRAFFIC_EVENTS_STORE_ENGINE` | main store engine | `sqlite` or `postgres` |
 | `NB_TRAFFIC_EVENTS_SQLITE_FILE` | `traffic_events.db` | Relative to the data directory |
 | `NB_TRAFFIC_EVENTS_POSTGRES_DSN` | main store DSN | Postgres connection string |
-| `NB_TRAFFIC_EVENTS_RETENTION` | `48h` | See retention |
-| `NB_TRAFFIC_EVENTS_MAX_RETENTION` | `168h` | See retention |
+| `NB_TRAFFIC_EVENTS_RETENTION` | `24h` | See retention |
+| `NB_TRAFFIC_EVENTS_LOCAL_MAX_EVENTS` | `500000` | See retention |
 | `NB_TRAFFIC_EVENTS_EXPORT_DIR` | unset, no export | NDJSON output directory |
 | `NB_TRAFFIC_EVENTS_EXPORT_FILE_MAX_MB` | `100` | Rotate a file at this size |
 | `NB_TRAFFIC_EVENTS_EXPORT_RETENTION` | `168h` | Delete rotated files older than this |
 
-The feature is on only when both `URL` and `SECRET` are set. A malformed value
+Event streaming takes `NB_EVENT_STREAMING_AUDIT_BACKFILL` (default `24h`) and
+`NB_EVENT_STREAMING_ALLOW_HTTP` (default `false`), and works without the
+traffic receiver, shipping audit events only.
+
+The traffic feature is on only when both `URL` and `SECRET` are set. A malformed value
 stops management from starting, rather than silently disabling the feature.
 
 ### Reverse proxy and dashboard
@@ -173,9 +255,9 @@ stops management from starting, rather than silently disabling the feature.
   management gRPC (h2c) upstream, the same as `/management.ManagementService/*`.
 - The stock dashboard shows Traffic Events on self-hosted only when it thinks it
   is licensed. Set `NETBIRD_LICENSED=true` on the dashboard container. This also
-  shows the other licensed screens (EDR, device approvals, notifications, event
-  streaming). Their APIs do not exist here, so management answers the GETs the
-  dashboard makes on load with empty lists
+  shows the other licensed screens (EDR, device approvals, notifications). Their
+  APIs do not exist here, so management answers the GETs the dashboard makes on
+  load with empty lists
   (`management/internals/server/licensed_stubs.go`) instead of 404 toasts.
   Those screens stay empty and cannot save.
 - Turn it on in Settings, Networks, Traffic Events. Requires NetBird client
@@ -238,6 +320,11 @@ set in `.env`. They share a forwarder's network namespace so the
 `NB_FORCE_USERSPACE_FIREWALL=true` (see above), and keep their state in named
 volumes so a recreate does not register a new peer.
 
+`log-catcher` (same profile) is a fake log platform that prints what it
+receives. Connect Generic HTTP with `http://log-catcher:8080/ingest`; the stack
+sets `NB_EVENT_STREAMING_ALLOW_HTTP=true` for it. Watch it with
+`docker compose logs -f log-catcher`.
+
 The forwarders skip Caddy. Through Caddy every long-lived gRPC stream (Sync,
 Job, Signal, flow events) is reset about every 60 seconds with
 `RST_STREAM INTERNAL_ERROR` and Caddy logging `reading: i/o timeout`. Raising
@@ -247,7 +334,7 @@ but a production proxy must be checked for the same behaviour.
 
 ## Not done yet
 
-- Exporting audit events and proxy access logs to the same NDJSON directory.
-- Direct HTTP sinks for Elastic and Sumo.
-- `/api/integrations/event-streaming` and notification APIs (stubbed with
-  empty GET responses only).
+- Streaming reverse-proxy access logs.
+- Audit events in the NDJSON export (they are streamed, not written to files).
+- Notification APIs (stubbed with empty GET responses only).
+- Leader election for shippers with more than one management replica.

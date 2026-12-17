@@ -49,6 +49,8 @@ services:
       - NB_TRAFFIC_EVENTS_URL=${TRAFFIC_EVENTS_URL:-http://localhost:8091}
       - NB_TRAFFIC_EVENTS_SECRET=${TRAFFIC_EVENTS_SECRET:-}
       - NB_TRAFFIC_EVENTS_EXPORT_DIR=/var/lib/netbird/export
+      # Lets event streaming post to the plain-http log-catcher below.
+      - NB_EVENT_STREAMING_ALLOW_HTTP=true
     command: ["--config", "/etc/netbird/config.yaml"]
 
   # Optional test peers: docker compose --profile clients up -d
@@ -62,6 +64,27 @@ services:
     command: ["tcp-listen:8091,fork,reuseaddr", "tcp-connect:netbird-server:80"]
     depends_on: [netbird-server]
   fwd-b: *forwarder
+
+  # Fake log platform for event streaming: connect Generic HTTP with
+  # http://log-catcher:8080/ingest and watch `docker compose logs -f log-catcher`.
+  log-catcher:
+    image: python:3-alpine
+    profiles: [clients]
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                print(body.decode(errors="replace"), flush=True)
+                self.send_response(200)
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        HTTPServer(("0.0.0.0", 8080), H).serve_forever()
 
   client-a: &client
     image: netbirdio/netbird:${CLIENT_IMAGE_TAG:-latest}
