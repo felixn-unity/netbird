@@ -73,27 +73,28 @@ func (m *Manager) AddSource(src Source) {
 	m.sources = append(m.sources, src)
 }
 
-// Start runs the shippers of every enabled integration.
-func (m *Manager) Start(ctx context.Context) error {
+// Start runs the shippers of every enabled integration and returns how many
+// it started.
+func (m *Manager) Start(ctx context.Context) (int, error) {
 	m.mu.Lock()
 	if m.ctx != nil || m.stopped {
 		m.mu.Unlock()
-		return nil
+		return 0, nil
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.mu.Unlock()
 
 	enabled, err := m.store.listEnabled(ctx)
 	if errors.Is(err, errNoEncryptionKey) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, d := range enabled {
 		m.restart(d)
 	}
-	return nil
+	return len(enabled), nil
 }
 
 // Stop ends every shipper and waits for them. It is safe to call more than once.
@@ -140,6 +141,7 @@ func (m *Manager) restart(d *decoded) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ctx == nil || m.stopped {
+		log.Warnf("event streaming: integration %d not started, the manager is not running", d.ID)
 		return
 	}
 	ctx, cancel := context.WithCancel(m.ctx)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -80,12 +81,18 @@ func (s *integrationStore) listEnabled(ctx context.Context) ([]*decoded, error) 
 	return s.openAll(rows)
 }
 
+// openAll decrypts rows, skipping any that cannot be read (for example after
+// the encryption key changed) so one bad row does not hide the others.
 func (s *integrationStore) openAll(rows []integration) ([]*decoded, error) {
 	out := make([]*decoded, 0, len(rows))
 	for _, row := range rows {
 		d, err := s.open(row)
-		if err != nil {
+		if errors.Is(err, errNoEncryptionKey) {
 			return nil, err
+		}
+		if err != nil {
+			log.Errorf("event streaming: skipping integration %d: %v", row.ID, err)
+			continue
 		}
 		out = append(out, d)
 	}

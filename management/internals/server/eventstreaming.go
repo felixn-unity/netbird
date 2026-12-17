@@ -33,8 +33,10 @@ func (s *BaseServer) EventStreaming() *eventstreaming.Manager {
 			log.Warn("event streaming: no store encryption key configured; integrations cannot be saved")
 		}
 
+		sources := []string{}
 		if lister, ok := s.EventStore().(eventstreaming.AuditLister); ok {
 			m.AddSource(eventstreaming.NewAuditSource(lister, s.Store(), auditBackfill()))
+			sources = append(sources, string(eventstreaming.LogTypeAudit))
 		} else {
 			log.Warn("event streaming: the activity store cannot be streamed; audit events are not shipped")
 		}
@@ -43,14 +45,17 @@ func (s *BaseServer) EventStreaming() *eventstreaming.Manager {
 			traffic.SetStreamingCursors(func(ctx context.Context) ([]eventstreaming.Cursor, error) {
 				return m.Cursors(ctx, eventstreaming.LogTypeTraffic)
 			})
+			sources = append(sources, string(eventstreaming.LogTypeTraffic))
 		}
 
-		s.AfterInit(func(*BaseServer) {
-			if err := m.Start(context.Background()); err != nil {
-				log.Errorf("event streaming: start shippers: %v", err)
-			}
-		})
+		// Started here rather than in AfterInit: the API handler that first
+		// builds this component is created after the AfterInit hooks ran.
+		started, err := m.Start(context.Background())
+		if err != nil {
+			log.Errorf("event streaming: start shippers: %v", err)
+		}
 		s.OnStop(m.Stop)
+		log.Infof("event streaming: sources %v, %d enabled integrations started", sources, started)
 		return m
 	})
 }

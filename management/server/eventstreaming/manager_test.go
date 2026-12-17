@@ -154,6 +154,7 @@ func TestAPIValidatesConfigs(t *testing.T) {
 		"datadog elsewhere":   `{"platform":"datadog","enabled":true,"config":{"api_key":"k","api_url":"https://evil.example.com/api/v2/logs"}}`,
 		"plain http":          `{"platform":"generic_http","enabled":true,"config":{"url":"http://logs.example.com"}}`,
 		"broken template":     `{"platform":"generic_http","enabled":true,"config":{"url":"https://logs.example.com","body_template":"{{.Message"}}`,
+		"unknown field":       `{"platform":"generic_http","enabled":true,"config":{"url":"https://logs.example.com","body_template":"{{.Severity}}"}}`,
 		"bad region":          `{"platform":"s3","enabled":true,"config":{"access_key":"a","secret_key":"s","bucket_name":"logs","region":"evil.com/x"}}`,
 		"missing stream":      `{"platform":"firehose","enabled":true,"config":{"access_key":"a","secret_key":"s","region":"eu-west-1"}}`,
 		"unknown key":         `{"platform":"datadog","enabled":true,"config":{"api_key":"k","site":"x"}}`,
@@ -235,7 +236,8 @@ func TestShipperDeliversEveryRecordOnceAfterAFailure(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Setenv(EnvAllowHTTP, "true")
 
-	require.NoError(t, m.Start(context.Background()))
+	_, err := m.Start(context.Background())
+	require.NoError(t, err)
 	d, err := m.create(context.Background(), testAccount, PlatformGenericHTTP,
 		map[string]string{keyURL: srv.URL, keyHeaders: `{"Authorization":"Bearer t0ken"}`}, true)
 	require.NoError(t, err)
@@ -275,7 +277,8 @@ func TestShipperStopsWhenDisabled(t *testing.T) {
 	srv := httptest.NewServer(c)
 	t.Cleanup(srv.Close)
 	t.Setenv(EnvAllowHTTP, "true")
-	require.NoError(t, m.Start(context.Background()))
+	_, err := m.Start(context.Background())
+	require.NoError(t, err)
 
 	d, err := m.create(context.Background(), testAccount, PlatformGenericHTTP, map[string]string{keyURL: srv.URL}, true)
 	require.NoError(t, err)

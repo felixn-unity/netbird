@@ -66,10 +66,15 @@ services:
   fwd-b: *forwarder
 
   # Fake log platform for event streaming: connect Generic HTTP with
-  # http://log-catcher:8080/ingest and watch `docker compose logs -f log-catcher`.
+  # http://log-catcher.local:8080/ingest and watch
+  # `docker compose logs -f log-catcher`. The dashboard's URL check wants a
+  # dotted host name, hence the alias.
   log-catcher:
     image: python:3-alpine
     profiles: [clients]
+    networks:
+      default:
+        aliases: [log-catcher.local]
     command:
       - python
       - -u

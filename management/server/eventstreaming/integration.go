@@ -3,6 +3,7 @@ package eventstreaming
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -223,7 +224,14 @@ func validateTemplate(body string) error {
 	if len(body) > maxTemplateLength {
 		return invalidf("body_template is longer than %d bytes", maxTemplateLength)
 	}
-	if _, err := parseTemplate(body); err != nil {
+	tmpl, err := parseTemplate(body)
+	if err != nil {
+		return invalidf("body_template: %v", err)
+	}
+	// Fields are checked only on execution, so render a sample record: a typo
+	// would otherwise fail every batch after the integration was saved.
+	sample := Record{Timestamp: time.Now().UTC(), Meta: []byte("{}"), Body: []byte("{}")}
+	if err := tmpl.Execute(io.Discard, newTemplateData(&sample)); err != nil {
 		return invalidf("body_template: %v", err)
 	}
 	return nil

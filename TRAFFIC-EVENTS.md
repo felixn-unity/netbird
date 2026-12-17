@@ -321,7 +321,8 @@ set in `.env`. They share a forwarder's network namespace so the
 volumes so a recreate does not register a new peer.
 
 `log-catcher` (same profile) is a fake log platform that prints what it
-receives. Connect Generic HTTP with `http://log-catcher:8080/ingest`; the stack
+receives. Connect Generic HTTP with `http://log-catcher.local:8080/ingest` (the
+dashboard refuses host names without a dot); the stack
 sets `NB_EVENT_STREAMING_ALLOW_HTTP=true` for it. Watch it with
 `docker compose logs -f log-catcher`.
 
