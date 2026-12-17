@@ -165,6 +165,43 @@ func (store *Store) Get(ctx context.Context, accountID string, offset, limit int
 	return store.processResult(ctx, events)
 }
 
+// ListAfterID returns up to limit events of an account with an ID above
+// afterID, oldest first, for streaming them to a log platform.
+func (store *Store) ListAfterID(ctx context.Context, accountID string, afterID uint64, limit int) ([]*activity.Event, error) {
+	var events []*eventWithNames
+	err := store.db.WithContext(ctx).Model(&activity.Event{}).
+		Select(`
+      events.*,
+      u.name  AS initiator_name,
+      u.email AS initiator_email,
+      t.name  AS target_name,
+      t.email AS target_email
+    `).
+		Joins(`LEFT JOIN deleted_users u ON u.id = events.initiator_id`).
+		Joins(`LEFT JOIN deleted_users t ON t.id = events.target_id`).
+		Where("events.account_id = ? AND events.id > ?", accountID, afterID).
+		Order("events.id ASC").Limit(limit).
+		Find(&events).Error
+	if err != nil {
+		return nil, err
+	}
+	return store.processResult(ctx, events)
+}
+
+// LastIDBefore returns the highest event ID of an account recorded before t,
+// or 0 when there is none.
+func (store *Store) LastIDBefore(ctx context.Context, accountID string, t time.Time) (uint64, error) {
+	var id *uint64
+	err := store.db.WithContext(ctx).Model(&activity.Event{}).
+		Select("MAX(id)").
+		Where("account_id = ? AND timestamp < ?", accountID, t).
+		Scan(&id).Error
+	if err != nil || id == nil {
+		return 0, err
+	}
+	return *id, nil
+}
+
 // Save persists an activity event and encrypts deleted user details using the caller's context.
 func (store *Store) Save(ctx context.Context, event *activity.Event) (*activity.Event, error) {
 	eventCopy := event.Copy()

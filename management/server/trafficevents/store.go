@@ -33,9 +33,9 @@ type endpointColumns struct {
 // eventRow is one reported flow event. It is denormalized so the API and the
 // exporters never join against the management store.
 type eventRow struct {
-	Seq            uint64    `gorm:"primaryKey;autoIncrement"`
+	Seq            uint64    `gorm:"primaryKey;autoIncrement;index:idx_traffic_events_account_seq,priority:2"`
 	EventID        string    `gorm:"uniqueIndex;not null"`
-	AccountID      string    `gorm:"not null;index:idx_traffic_events_account_window,priority:1"`
+	AccountID      string    `gorm:"not null;index:idx_traffic_events_account_window,priority:1;index:idx_traffic_events_account_seq,priority:1"`
 	WindowStart    time.Time `gorm:"index:idx_traffic_events_account_window,priority:2"`
 	WindowEnd      time.Time
 	Timestamp      time.Time
@@ -228,13 +228,38 @@ func (s *eventStore) setCursor(ctx context.Context, sink string, seq uint64) err
 	return nil
 }
 
-// deleteReceivedBefore removes rows received before cutoff, limited to rows
-// with seq at most maxSeq, in chunks so a large purge never holds a long lock.
-func (s *eventStore) deleteReceivedBefore(ctx context.Context, cutoff time.Time, maxSeq uint64) (int64, error) {
+// afterForAccount returns up to limit rows of an account with seq greater
+// than seq, oldest first.
+func (s *eventStore) afterForAccount(ctx context.Context, accountID string, seq uint64, limit int) ([]eventRow, error) {
+	var rows []eventRow
+	err := s.db.WithContext(ctx).Where("account_id = ? AND seq > ?", accountID, seq).
+		Order("seq ASC").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read traffic events after %d: %w", seq, err)
+	}
+	return rows, nil
+}
+
+// capSeq returns the highest seq that falls outside the newest keep rows, or 0
+// when the store holds no more than keep rows' worth of seqs.
+func (s *eventStore) capSeq(ctx context.Context, keep int) (uint64, error) {
+	var maxSeq *uint64
+	if err := s.db.WithContext(ctx).Model(&eventRow{}).Select("MAX(seq)").Scan(&maxSeq).Error; err != nil {
+		return 0, fmt.Errorf("read max seq: %w", err)
+	}
+	if maxSeq == nil || *maxSeq <= uint64(keep) {
+		return 0, nil
+	}
+	return *maxSeq - uint64(keep), nil
+}
+
+// deleteExpired removes rows received before cutoff or with seq at most
+// maxSeq, in chunks so a large purge never holds a long lock.
+func (s *eventStore) deleteExpired(ctx context.Context, cutoff time.Time, maxSeq uint64) (int64, error) {
 	var deleted int64
 	for {
 		sub := s.db.Model(&eventRow{}).Select("seq").
-			Where("received_at < ? AND seq <= ?", cutoff, maxSeq).Limit(deleteChunk)
+			Where("received_at < ? OR seq <= ?", cutoff, maxSeq).Limit(deleteChunk)
 		res := s.db.WithContext(ctx).Where("seq IN (?)", sub).Delete(&eventRow{})
 		if res.Error != nil {
 			return deleted, fmt.Errorf("delete traffic events: %w", res.Error)
@@ -249,11 +274,16 @@ func (s *eventStore) deleteReceivedBefore(ctx context.Context, cutoff time.Time,
 	}
 }
 
-// countReceivedBefore counts rows received before cutoff with seq above minSeq:
-// rows that retention would drop without any sink having shipped them.
-func (s *eventStore) countReceivedBefore(ctx context.Context, cutoff time.Time, minSeq uint64) (int64, error) {
+// countExpiredAfter counts the rows deleteExpired would remove that have seq
+// above minSeq, limited to one account unless accountID is empty: rows a
+// consumer has not shipped yet.
+func (s *eventStore) countExpiredAfter(ctx context.Context, cutoff time.Time, maxSeq, minSeq uint64, accountID string) (int64, error) {
+	q := s.db.WithContext(ctx).Model(&eventRow{}).
+		Where("(received_at < ? OR seq <= ?) AND seq > ?", cutoff, maxSeq, minSeq)
+	if accountID != "" {
+		q = q.Where("account_id = ?", accountID)
+	}
 	var n int64
-	err := s.db.WithContext(ctx).Model(&eventRow{}).
-		Where("received_at < ? AND seq > ?", cutoff, minSeq).Count(&n).Error
+	err := q.Count(&n).Error
 	return n, err
 }

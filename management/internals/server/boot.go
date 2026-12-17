@@ -235,6 +235,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_event_streaming", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		s.EventStreaming().RegisterRoutes(apiRouter)
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_licensed_stubs", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		registerLicensedStubs(apiRouter)

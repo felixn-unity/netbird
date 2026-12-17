@@ -163,39 +163,75 @@ func TestExporterWritesNDJSONAndAdvancesCursor(t *testing.T) {
 	assert.Zero(t, n, "nothing new to export")
 }
 
-func TestRetentionKeepsUnshippedRowsUntilMaxRetention(t *testing.T) {
+func TestRetentionDeletesExpiredRowsEvenWhenUnshipped(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
 	now := time.Now().UTC()
-	// Received 3 days ago (past retention), 10 days ago (past max retention), and now.
-	seeded := seedRows(t, s, now.Add(-72*time.Hour), now.Add(-240*time.Hour), now)
+	// Received 3 days ago (past retention) and now.
+	seeded := seedRows(t, s, now.Add(-72*time.Hour), now)
 
 	sink, err := newFileSink(filepath.Join(dir, "export"), 1)
 	require.NoError(t, err)
 	svc := &Service{
-		cfg:   &Config{Retention: 48 * time.Hour, MaxRetention: 168 * time.Hour, ExportRetention: 168 * time.Hour},
+		cfg:   &Config{Retention: 24 * time.Hour, LocalMaxEvents: 1000, ExportRetention: 168 * time.Hour},
 		store: s,
 		sink:  sink,
 	}
 
-	// Nothing shipped yet: only the row past max retention goes.
+	// Nothing was exported, but the local store is a bounded buffer: the old
+	// row goes anyway.
 	svc.applyRetention(context.Background())
-	assert.ElementsMatch(t, []string{seeded[0].EventID, seeded[2].EventID}, eventIDs(t, s))
-
-	// Once shipped, the row past retention goes too.
-	require.NoError(t, s.setCursor(context.Background(), fileSinkName, seeded[2].Seq))
-	svc.applyRetention(context.Background())
-	assert.ElementsMatch(t, []string{seeded[2].EventID}, eventIDs(t, s))
+	assert.ElementsMatch(t, []string{seeded[1].EventID}, eventIDs(t, s), "rows past retention are dropped, shipped or not")
 }
 
-func TestRetentionWithoutExporterIsTimeBased(t *testing.T) {
+func TestRetentionCapsLocalRows(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	now := time.Now().UTC()
-	seeded := seedRows(t, s, now.Add(-72*time.Hour), now)
+	seeded := seedRows(t, s, now, now, now, now, now)
 
-	svc := &Service{cfg: &Config{Retention: 48 * time.Hour, MaxRetention: 168 * time.Hour}, store: s}
+	svc := &Service{cfg: &Config{Retention: 24 * time.Hour, LocalMaxEvents: 2}, store: s}
 	svc.applyRetention(context.Background())
-	assert.ElementsMatch(t, []string{seeded[1].EventID}, eventIDs(t, s))
+	assert.ElementsMatch(t, []string{seeded[3].EventID, seeded[4].EventID}, eventIDs(t, s), "only the newest rows within the cap stay")
+}
+
+func TestRetentionCountsRowsAStreamHasNotShipped(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	now := time.Now().UTC()
+	seeded := seedRows(t, s, now, now, now, now)
+
+	capSeq, err := s.capSeq(context.Background(), 1)
+	require.NoError(t, err)
+	cutoff := now.Add(-time.Hour)
+	// A stream that shipped the first row loses the next two to the cap.
+	n, err := s.countExpiredAfter(context.Background(), cutoff, capSeq, seeded[0].Seq, testAccount)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n, "rows past the cap that the stream has not shipped")
+	n, err = s.countExpiredAfter(context.Background(), cutoff, capSeq, seeded[0].Seq, "other-account")
+	require.NoError(t, err)
+	assert.Zero(t, n, "another account's cursor is unaffected")
+}
+
+func TestStreamSourceReadsAccountRowsInOrder(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	now := time.Now().UTC()
+	seeded := seedRows(t, s, now, now, now)
+	src := &streamSource{store: s}
+
+	recs, err := src.After(context.Background(), testAccount, seeded[0].Seq, 10)
+	require.NoError(t, err)
+	require.Len(t, recs, 2)
+	assert.Equal(t, seeded[1].Seq, recs[0].Position)
+	assert.Equal(t, seeded[1].EventID, recs[0].ID)
+	assert.Equal(t, "TCP felix-laptop 100.72.0.10:52313 -> orders-db 10.10.0.5:5432 (start, end)", recs[0].Message)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(recs[0].Body, &line))
+	assert.Equal(t, "traffic", line["log_type"], "the body carries the log type")
+	assert.Equal(t, testAccount, line["account_id"])
+
+	other, err := src.After(context.Background(), "other-account", 0, 10)
+	require.NoError(t, err)
+	assert.Empty(t, other, "rows of other accounts are not returned")
 }
 
 func eventIDs(t *testing.T, s *eventStore) []string {
@@ -276,15 +312,16 @@ func TestConfigFromEnv(t *testing.T) {
 	assert.Error(t, err, "short secrets are refused")
 
 	t.Setenv(EnvSecret, testSecret)
-	t.Setenv(EnvRetention, "200h")
+	t.Setenv(EnvLocalMaxEvents, "0")
 	_, err = ConfigFromEnv()
-	assert.Error(t, err, "retention above max retention is refused")
+	assert.Error(t, err, "a zero local cap is refused")
 
-	t.Setenv(EnvRetention, "")
+	t.Setenv(EnvLocalMaxEvents, "")
 	cfg, err = ConfigFromEnv()
 	require.NoError(t, err)
 	assert.Equal(t, time.Minute, cfg.Interval)
-	assert.Equal(t, 48*time.Hour, cfg.Retention)
+	assert.Equal(t, 24*time.Hour, cfg.Retention)
+	assert.Equal(t, defaultLocalMaxEvents, cfg.LocalMaxEvents)
 	assert.Equal(t, fmt.Sprint(defaultExportFileMaxMB), fmt.Sprint(cfg.ExportFileMaxMB))
 }
 

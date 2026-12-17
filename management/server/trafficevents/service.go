@@ -3,9 +3,9 @@ package trafficevents
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -15,15 +15,13 @@ import (
 
 	flowproto "github.com/netbirdio/netbird/flow/proto"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
+	"github.com/netbirdio/netbird/management/server/eventstreaming"
 	"github.com/netbirdio/netbird/management/server/integrations/extra_settings"
 	"github.com/netbirdio/netbird/management/server/store"
 )
 
 const (
-	retentionInterval = 5 * time.Minute
-	// allRows is an upper seq bound covering every row. SQL drivers refuse
-	// uint64 values with the high bit set, so it stops at MaxInt64.
-	allRows uint64 = math.MaxInt64
+	retentionInterval = time.Minute
 )
 
 // Deps are the management components the service reads from.
@@ -52,6 +50,7 @@ type Service struct {
 	flowConfig *FlowConfigBuilder
 	receiver   *receiver
 	sink       *fileSink
+	backlogs   atomic.Pointer[func(ctx context.Context) ([]eventstreaming.Cursor, error)]
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -184,38 +183,73 @@ func (s *Service) runRetention(ctx context.Context) {
 	}
 }
 
-// applyRetention deletes shipped rows after Retention and any row after
-// MaxRetention. Without an exporter every row counts as shipped.
+// applyRetention keeps the local store bounded: rows older than Retention and
+// rows beyond the newest LocalMaxEvents are deleted whether or not a consumer
+// shipped them. Consumers that fall behind lose those rows, with a warning.
 func (s *Service) applyRetention(ctx context.Context) {
 	now := time.Now().UTC()
-	shipped := allRows
-	if s.sink != nil {
-		cursor, err := s.store.cursor(ctx, fileSinkName)
-		if err != nil {
-			log.Warnf("traffic events: retention skipped: %v", err)
-			return
-		}
-		shipped = cursor
-		s.sink.removeOlderThan(now.Add(-s.cfg.ExportRetention))
+	cutoff := now.Add(-s.cfg.Retention)
+	capSeq, err := s.store.capSeq(ctx, s.cfg.LocalMaxEvents)
+	if err != nil {
+		log.Warnf("traffic events: retention skipped: %v", err)
+		return
 	}
-
-	if n, err := s.store.deleteReceivedBefore(ctx, now.Add(-s.cfg.Retention), shipped); err != nil {
+	s.warnUnshipped(ctx, cutoff, capSeq)
+	if n, err := s.store.deleteExpired(ctx, cutoff, capSeq); err != nil {
 		log.Warnf("traffic events: retention: %v", err)
 	} else if n > 0 {
 		log.Debugf("traffic events: retention removed %d events", n)
 	}
-
-	if s.sink == nil {
-		return
-	}
-	hardCutoff := now.Add(-s.cfg.MaxRetention)
-	if n, err := s.store.countReceivedBefore(ctx, hardCutoff, shipped); err == nil && n > 0 {
-		log.Warnf("traffic events: dropping %d events older than %s that were never exported", n, s.cfg.MaxRetention)
-	}
-	if _, err := s.store.deleteReceivedBefore(ctx, hardCutoff, allRows); err != nil {
-		log.Warnf("traffic events: retention: %v", err)
+	if s.sink != nil {
+		s.sink.removeOlderThan(now.Add(-s.cfg.ExportRetention))
 	}
 }
+
+func (s *Service) warnUnshipped(ctx context.Context, cutoff time.Time, capSeq uint64) {
+	for _, c := range s.consumers(ctx) {
+		n, err := s.store.countExpiredAfter(ctx, cutoff, capSeq, c.Position, c.AccountID)
+		if err != nil {
+			log.Debugf("traffic events: count unshipped events: %v", err)
+			continue
+		}
+		if n == 0 {
+			continue
+		}
+		name := "the NDJSON export"
+		if c.IntegrationID != 0 {
+			name = fmt.Sprintf("event streaming integration %d", c.IntegrationID)
+		}
+		log.Warnf("traffic events: local limit reached, dropping %d events %s has not shipped", n, name)
+	}
+}
+
+// consumers returns the position of every reader of the local store.
+func (s *Service) consumers(ctx context.Context) []eventstreaming.Cursor {
+	var out []eventstreaming.Cursor
+	if s.sink != nil {
+		pos, err := s.store.cursor(ctx, fileSinkName)
+		if err == nil {
+			out = append(out, eventstreaming.Cursor{Position: pos})
+		}
+	}
+	if fn := s.backlogs.Load(); fn != nil {
+		cursors, err := (*fn)(ctx)
+		if err != nil {
+			log.Debugf("traffic events: read streaming cursors: %v", err)
+		}
+		out = append(out, cursors...)
+	}
+	return out
+}
+
+// SetStreamingCursors registers where event streaming reads from, so
+// retention can warn before it drops rows an integration has not shipped.
+func (s *Service) SetStreamingCursors(fn func(ctx context.Context) ([]eventstreaming.Cursor, error)) {
+	s.backlogs.Store(&fn)
+}
+
+// StreamSource returns the traffic events as an event streaming source.
+func (s *Service) StreamSource() eventstreaming.Source { return &streamSource{store: s.store} }
 
 // openConn opens the spool database. It follows the main store's engine unless
 // configured otherwise: SQLite gets its own file, Postgres reuses the main DSN.

@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -28,10 +30,12 @@ const (
 	EnvSqliteFile = "NB_TRAFFIC_EVENTS_SQLITE_FILE"
 	// EnvPostgresDSN is the Postgres spool DSN. Unset reuses the main store DSN.
 	EnvPostgresDSN = "NB_TRAFFIC_EVENTS_POSTGRES_DSN"
-	// EnvRetention is how long rows are kept once every exporter has shipped them.
+	// EnvRetention is how long rows are kept locally, shipped or not.
 	EnvRetention = "NB_TRAFFIC_EVENTS_RETENTION"
-	// EnvMaxRetention is how long rows are kept at most, shipped or not.
-	EnvMaxRetention = "NB_TRAFFIC_EVENTS_MAX_RETENTION"
+	// EnvLocalMaxEvents caps the rows kept locally, shipped or not.
+	EnvLocalMaxEvents = "NB_TRAFFIC_EVENTS_LOCAL_MAX_EVENTS"
+	// envMaxRetention is no longer read; it is only reported when still set.
+	envMaxRetention = "NB_TRAFFIC_EVENTS_MAX_RETENTION"
 	// EnvExportDir is the NDJSON export directory. Export is off while it is unset.
 	EnvExportDir = "NB_TRAFFIC_EVENTS_EXPORT_DIR"
 	// EnvExportFileMaxMB is the size at which an export file is rotated.
@@ -41,8 +45,8 @@ const (
 
 	defaultSqliteFile      = "traffic_events.db"
 	defaultInterval        = time.Minute
-	defaultRetention       = 48 * time.Hour
-	defaultMaxRetention    = 7 * 24 * time.Hour
+	defaultRetention       = 24 * time.Hour
+	defaultLocalMaxEvents  = 500000
 	defaultExportRetention = 7 * 24 * time.Hour
 	defaultExportFileMaxMB = 100
 	minSecretLength        = 32
@@ -61,8 +65,8 @@ type Config struct {
 	SqliteFile  string
 	PostgresDSN string
 
-	Retention    time.Duration
-	MaxRetention time.Duration
+	Retention      time.Duration
+	LocalMaxEvents int
 
 	ExportDir       string
 	ExportFileMaxMB int
@@ -120,11 +124,17 @@ func (c *Config) readRetention() error {
 	if c.Retention, err = envDuration(EnvRetention, defaultRetention); err != nil {
 		return err
 	}
-	if c.MaxRetention, err = envDuration(EnvMaxRetention, defaultMaxRetention); err != nil {
+	if c.Retention <= 0 {
+		return fmt.Errorf("%s must be positive", EnvRetention)
+	}
+	if c.LocalMaxEvents, err = envInt(EnvLocalMaxEvents, defaultLocalMaxEvents); err != nil {
 		return err
 	}
-	if c.MaxRetention < c.Retention {
-		return fmt.Errorf("%s must not be shorter than %s", EnvMaxRetention, EnvRetention)
+	if c.LocalMaxEvents <= 0 {
+		return fmt.Errorf("%s must be positive", EnvLocalMaxEvents)
+	}
+	if os.Getenv(envMaxRetention) != "" {
+		log.Warnf("%s is no longer used; the local store keeps %s and %s", envMaxRetention, EnvRetention, EnvLocalMaxEvents)
 	}
 	if c.ExportRetention, err = envDuration(EnvExportRetention, defaultExportRetention); err != nil {
 		return err

@@ -22,6 +22,5 @@ func registerLicensedStubs(router *mux.Router) {
 
 	router.HandleFunc("/integrations/notifications/channels", emptyList).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/integrations/notifications/types", emptyMap).Methods(http.MethodGet, http.MethodOptions)
-	router.HandleFunc("/integrations/event-streaming", emptyList).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/peers/edr/bypassed", emptyList).Methods(http.MethodGet, http.MethodOptions)
 }
