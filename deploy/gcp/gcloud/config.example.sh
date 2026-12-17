@@ -13,7 +13,7 @@ SERVER_TAG="v0.85.0-fork1"
 DASHBOARD_IMAGE="netbirdio/dashboard:v2.102.1"   # pinned: the licensed stubs match this build
 RELAY_IMAGE="netbirdio/relay:0.85.0"
 
-CORE_MACHINE="e2-standard-4"
+CORE_MACHINE="e2-standard-4"         # e2-standard-8 for ~5,000 peers, see DEPLOY-GCP.md
 SQL_TIER="db-custom-2-7680"           # 2 vCPU, 7.5 GB
 RELAY_MACHINE="e2-standard-2"
 

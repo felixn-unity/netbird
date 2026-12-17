@@ -6,6 +6,50 @@ several regions. The commands live in [`deploy/gcp/`](deploy/gcp): Terraform
 (recommended) and an equivalent gcloud script. Both use the same VM startup
 scripts.
 
+## Production runbook
+
+The order to follow when going live. Each step links to the details.
+
+**Before you start**
+
+- A dedicated GCP project with billing, and Owner on it for whoever deploys
+  (Terraform creates service accounts, IAM bindings, private service access
+  and secrets).
+- Tools: `gcloud`, Terraform 1.5 or newer, Docker with `buildx`.
+- Control of DNS for two names: the control plane (`netbird.example.com`) and a
+  relay zone (`*.relay.example.com`, one A record per relay).
+- Admin on the Okta tenant: the OIDC app and the SCIM app move to the new
+  domain.
+- Decisions, written into `terraform.tfvars`:
+
+  | Setting | Decide |
+  | --- | --- |
+  | `region`, `core_zones` | Where the control plane and database live: closest to most users and to Okta |
+  | `core_machine_type` | From the expected peer count, see [Sizing](#sizing-for-production) (`e2-standard-8` for 5,000) |
+  | `sql_tier` | `db-custom-2-7680` unless the load test says otherwise |
+  | `relays` | Regions with users, 2 relays each, 7 at most |
+  | `server_image` tag | The fork commit being released, e.g. `v0.85.0-fork1` |
+  | `relay_le_email` | A team mailbox for Let's Encrypt expiry notices |
+
+**Steps**
+
+1. Create the Terraform state bucket (commands in
+   `deploy/gcp/terraform/backend.tf.example`), readable only by deployers.
+2. Run the load test and the test-project rehearsal from
+   [Before go-live](#before-go-live) in a separate project first.
+3. [Deploy with Terraform](#deploying-with-terraform-recommended): registry,
+   image, then everything else.
+4. Create the DNS records and wait for the managed certificate
+   ([After the first deploy](#after-the-first-deploy), step 1).
+5. **Create the owner account at once** (step 2 there). Until it exists,
+   anyone who reaches the site can claim the instance.
+6. Connect Okta OIDC and SCIM, check a test peer, add event streaming
+   endpoints (steps 3 to 6).
+7. Turn on [monitoring](#monitoring).
+8. Enroll peers with `netbird up --management-url https://<domain>`, through
+   Okta login or a new setup key. Production starts empty: peers from the dev
+   stack enroll again.
+
 ## Why VMs and not GKE
 
 Management and Signal run as **one active copy** (see
@@ -311,14 +355,25 @@ core VM with a new template (new image tag or relay list), delete-first.
 1. Create the A records from `terraform output dns_records` or
    `./deploy.sh dns`. The managed certificate is issued only once the domain
    points at the load balancer, which can take up to an hour.
-2. Okta OIDC app: sign-in redirect `https://<domain>/oauth2/callback`; update
-   the IdP connector in the dashboard with the same client.
-3. Okta SCIM app: base URL `https://<domain>/api/scim/v2`, bearer token from
-   `gcloud secrets versions access latest --secret netbird-scim-token`.
-4. Check on a test peer: `netbird status -d` shows management and Signal
+2. **Owner account.** On an empty database `POST /api/setup` is
+   unauthenticated and creates the first owner, so whoever gets there first
+   owns the instance. Open `https://<domain>` as soon as the certificate is
+   active and create the owner (a local account in the embedded IdP, kept as
+   break-glass access next to Okta). Confirm it is closed:
+   `curl -s https://<domain>/api/instance` must show `"setup_required":false`.
+   To close the window completely, keep the domain out of DNS and reach the
+   load balancer IP with `curl --resolve` until this is done.
+3. Okta OIDC app: sign-in redirect `https://<domain>/oauth2/callback`. In the
+   dashboard, add Okta as the identity provider with the same client (the
+   client secret is entered there only).
+4. Okta SCIM app: base URL `https://<domain>/api/scim/v2`, bearer token from
+   `gcloud secrets versions access latest --secret netbird-scim-token`. Paste
+   it into Okta directly; do not store it elsewhere.
+5. Check on a test peer: `netbird status -d` shows management and Signal
    connected, the relay list, and a home relay near the peer.
-5. Event streaming: add endpoints in the dashboard. Only https endpoints are
-   accepted.
+6. Event streaming: add endpoints in the dashboard. Only https endpoints are
+   accepted. A new integration backfills the last 24 hours of audit events
+   (`NB_EVENT_STREAMING_AUDIT_BACKFILL`), and the traffic event buffer.
 
 The local dev stack's SQLite data is not migrated. Production starts empty.
 
@@ -337,6 +392,52 @@ The local dev stack's SQLite data is not migrated. Production starts empty.
   That is everything; the VMs hold nothing.
 - **Rotate the relay secret:** add a new secret version, roll the core, then
   reboot every relay. Peers reconnect with new tokens within the token TTL.
+- **Roll back the server:** apply with the previous `server_image` tag (or set
+  the old `SERVER_TAG` and run `./deploy.sh roll-core`). Safe only if the new
+  version ran no store migration; for a release that changes the schema, take
+  an on-demand Cloud SQL backup first
+  (`gcloud sql backups create --instance <instance>`) and restore it with the
+  old image if you roll back.
+- **Restore the database:** point-in-time recovery clones into a new instance
+  (`gcloud sql instances clone <instance> <new> --point-in-time <RFC3339>`).
+  Stop the core group first (resize to 0), point `netbird-db-host` at the
+  clone, then resize to 1. The clone is outside Terraform state, so with
+  Terraform prefer restoring a daily backup into the existing instance
+  (`gcloud sql backups restore <backup-id> --restore-instance <instance>`) and
+  use a clone only when you need a point in time. Rehearse it once before
+  go-live.
+
+## Monitoring
+
+Nothing is created by the deploy scripts. The minimum, in Cloud Monitoring:
+
+```bash
+# Control plane: the same unauthenticated, database-free endpoint the
+# health check uses, probed from several regions every minute.
+gcloud monitoring uptime create netbird-api \
+  --resource-type uptime-url \
+  --resource-labels host=<domain>,project_id=<project> \
+  --protocol https --path /api/instance --period 1 --status-codes 200
+
+# Each relay: TLS on 443.
+gcloud monitoring uptime create netbird-relay-eu-0 \
+  --resource-type uptime-url \
+  --resource-labels host=relay-eu-0.<relay_domain>,project_id=<project> \
+  --protocol tcp --port 443 --period 5
+```
+
+Then add alert policies, with a notification channel for the team, on:
+
+- the uptime checks failing;
+- the core group having no healthy instance (load balancer backend health);
+- Cloud SQL CPU above 80 % and disk above 80 %, and the instance not up;
+- core VM CPU above 80 % for 15 minutes (the sign to size up);
+- the managed certificate and relay certificates: the uptime checks catch an
+  expired one.
+
+Event streaming delivery problems show only in the server log (retry warnings),
+so ship the core VM's container logs to Cloud Logging with the Ops Agent and
+alert on `event streaming` warnings.
 
 ## gcloud or Terraform
 
@@ -362,5 +463,8 @@ test project, but it cannot update or remove anything.
 - [ ] Trigger a Cloud SQL failover and confirm the server reconnects.
 - [ ] Block UDP between two test peers in different regions and confirm they
       connect through relays.
+- [ ] Restore a Cloud SQL backup in the test project and confirm the server
+      comes back with its data.
+- [ ] Monitoring and alerts are in place ([Monitoring](#monitoring)).
 - [ ] Okta login, SCIM sync and an event streaming endpoint work against the
       new domain.

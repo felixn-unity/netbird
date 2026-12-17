@@ -5,3 +5,7 @@ core_zones   = ["europe-west1-b", "europe-west1-c", "europe-west1-d"]
 domain       = "netbird.example.com"
 relay_domain = "relay.example.com"
 server_image = "europe-west1-docker.pkg.dev/my-netbird-project/netbird/server:v0.85.0-fork1"
+
+# Size for the expected peer count; see DEPLOY-GCP.md, Sizing for production.
+core_machine_type = "e2-standard-8"
+relay_le_email    = "netbird-ops@example.com"
