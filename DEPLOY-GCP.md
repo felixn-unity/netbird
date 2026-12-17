@@ -196,6 +196,51 @@ installed) with
 and add its URL to the relay list. See [RELAYS.md](RELAYS.md) for adding and
 removing relays.
 
+## Sizing for production
+
+NetBird's "Control Plane Architecture & Hardware Minimum Recommendation"
+(active-active, 5,000 users or peers) asks for:
+
+| Component | Nodes | Per node |
+| --- | --- | --- |
+| Management | 2 | 4 vCPU / 8 GB |
+| Signal | 2 | 4 vCPU / 8 GB |
+| Dashboard | 2 | 2 vCPU / 4 GB |
+| Control plane NATS | 3 | 2 vCPU / 4 GB |
+| Redis | 2 | 2 vCPU / 4 GB |
+| Traffic logs receiver, enricher, NATS | 2, 1–2, 3 | 4/8, 4/8, 2/4 |
+| PostgreSQL | primary + replica | 2 vCPU / 8 GB |
+| Relays | 2 per region | 2 vCPU / 4 GB, 1 Gbps or more |
+| Load balancer | managed | gRPC streams and WebSocket on 443 |
+
+Operational notes from the same document: under 5 ms between the core
+services, SSD storage for NATS and Redis, and unmetered or high-bandwidth
+relays.
+
+**What applies to this fork.** The NATS clusters, the traffic logs pipeline
+and active-active management are the commercial build. None of it is in this
+repository, so this fork runs one management copy (see
+[The core VM](#the-core-vm)), and traffic events are handled in the server
+itself and shipped by event streaming ([TRAFFIC-EVENTS.md](TRAFFIC-EVENTS.md)).
+Redis is optional here: `NB_CACHE_REDIS_ADDRESS` moves the IdP cache and
+one-time tokens out of process memory, which only matters with more than one
+management copy, so it is left out.
+
+Mapped onto this layout:
+
+| Here | Default | For 5,000 peers |
+| --- | --- | --- |
+| Core VM (management, signal, dashboard in one) | `e2-standard-4` (4 vCPU / 16 GB) | **`e2-standard-8` or `n2-standard-8`** (8 vCPU / 32 GB): the CPU of one management plus one signal node, since both run in one process |
+| Cloud SQL, regional (HA standby) | `db-custom-2-7680` (2 vCPU / 7.5 GB) | Meets it. Watch CPU and connections after go-live. |
+| Relays | `e2-standard-2` (2 vCPU / 8 GB), 2 per region | Meets it. e2-standard-2 egress is capped at 4 Gbps. |
+| Load balancer | global external ALB | Meets it, with the stream limits in [The load balancer](#the-load-balancer). |
+
+Set the core size with `core_machine_type` in `terraform.tfvars` or
+`CORE_MACHINE` in `config.sh`. A change recreates the core VM, so do it in a
+maintenance window. Without a second management copy, the document's
+zero-downtime upgrades are not reachable; the outage on upgrade or VM loss is
+the one in [Failover](#failover).
+
 ## Deploying with Terraform (recommended)
 
 ```bash
@@ -284,6 +329,8 @@ test project, but it cannot update or remove anything.
 
 ## Before go-live
 
+- [ ] Size the core VM for the expected peer count (see
+      [Sizing for production](#sizing-for-production)): 8 vCPU for 5,000 peers.
 - [ ] Apply in a test project end to end.
 - [ ] A peer stays connected for a day through the load balancer without
       repeated reconnects in its log.
