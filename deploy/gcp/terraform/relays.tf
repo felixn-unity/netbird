@@ -10,7 +10,6 @@ resource "google_compute_instance" "relay" {
   name         = each.key
   zone         = each.value.zone
   machine_type = var.relay_machine_type
-  tags         = ["netbird-relay"]
 
   boot_disk {
     initialize_params {
@@ -28,7 +27,7 @@ resource "google_compute_instance" "relay" {
   }
 
   service_account {
-    email  = google_service_account.relay.email
+    email  = google_service_account.relay[each.key].email
     scopes = ["cloud-platform"]
   }
 
@@ -50,5 +49,10 @@ resource "google_compute_instance" "relay" {
   # script; do not replace the VM and lose its certificate cache over it.
   allow_stopping_for_update = true
 
-  depends_on = [google_secret_manager_secret_iam_member.relay]
+  # The firewall must be open before first boot, or the Let's Encrypt
+  # challenge on 443 fails.
+  depends_on = [
+    google_secret_manager_secret_iam_member.relay,
+    google_compute_firewall.relay,
+  ]
 }

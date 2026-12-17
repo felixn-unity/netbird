@@ -28,7 +28,6 @@ resource "google_compute_instance_template" "core" {
   name_prefix  = "netbird-core-"
   machine_type = var.core_machine_type
   region       = var.region
-  tags         = ["netbird-core"]
 
   disk {
     source_image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
@@ -114,5 +113,6 @@ resource "google_compute_region_instance_group_manager" "core" {
     google_sql_database.db,
     google_sql_user.netbird,
     google_compute_router_nat.core,
+    google_compute_firewall.lb,
   ]
 }

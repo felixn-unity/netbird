@@ -56,12 +56,16 @@ resource "google_compute_router_nat" "core" {
   }
 }
 
+# Rules target service accounts, not network tags. Set manage_firewall =
+# false when a central firewall repository owns the rules; the outputs
+# core_service_account and relay_service_accounts are what those rules need.
 resource "google_compute_firewall" "lb" {
-  name          = "netbird-allow-lb"
-  network       = google_compute_network.netbird.id
-  direction     = "INGRESS"
-  source_ranges = ["130.211.0.0/22", "35.191.0.0/16"]
-  target_tags   = ["netbird-core"]
+  count                   = var.manage_firewall ? 1 : 0
+  name                    = "netbird-allow-lb"
+  network                 = google_compute_network.netbird.id
+  direction               = "INGRESS"
+  source_ranges           = ["130.211.0.0/22", "35.191.0.0/16"]
+  target_service_accounts = [google_service_account.core.email]
 
   allow {
     protocol = "tcp"
@@ -70,11 +74,12 @@ resource "google_compute_firewall" "lb" {
 }
 
 resource "google_compute_firewall" "iap_ssh" {
-  name          = "netbird-allow-iap-ssh"
-  network       = google_compute_network.netbird.id
-  direction     = "INGRESS"
-  source_ranges = ["35.235.240.0/20"]
-  target_tags   = ["netbird-core", "netbird-relay"]
+  count                   = var.manage_firewall ? 1 : 0
+  name                    = "netbird-allow-iap-ssh"
+  network                 = google_compute_network.netbird.id
+  direction               = "INGRESS"
+  source_ranges           = ["35.235.240.0/20"]
+  target_service_accounts = values(local.vm_service_accounts)
 
   allow {
     protocol = "tcp"
@@ -83,11 +88,12 @@ resource "google_compute_firewall" "iap_ssh" {
 }
 
 resource "google_compute_firewall" "relay" {
-  name          = "netbird-allow-relay"
-  network       = google_compute_network.netbird.id
-  direction     = "INGRESS"
-  source_ranges = ["0.0.0.0/0"]
-  target_tags   = ["netbird-relay"]
+  count                   = var.manage_firewall ? 1 : 0
+  name                    = "netbird-allow-relay"
+  network                 = google_compute_network.netbird.id
+  direction               = "INGRESS"
+  source_ranges           = ["0.0.0.0/0"]
+  target_service_accounts = [for sa in google_service_account.relay : sa.email]
 
   allow {
     protocol = "tcp"

@@ -41,19 +41,29 @@ resource "google_service_account" "core" {
   display_name = "NetBird core VM"
 }
 
+# One service account per relay, so firewall rules and IAM can name a single
+# relay. The id is "nb-" plus the relay name.
 resource "google_service_account" "relay" {
-  account_id   = "netbird-relay"
-  display_name = "NetBird relay VMs"
+  for_each     = var.relays
+  account_id   = "nb-${each.key}"
+  display_name = "NetBird relay ${each.key}"
+}
+
+locals {
+  vm_service_accounts = merge(
+    { core = google_service_account.core.email },
+    { for name, sa in google_service_account.relay : name => sa.email },
+  )
 }
 
 resource "google_project_iam_member" "vm_logging" {
   for_each = {
-    for pair in setproduct(["core", "relay"], ["roles/logging.logWriter", "roles/monitoring.metricWriter"]) :
+    for pair in setproduct(keys(local.vm_service_accounts), ["roles/logging.logWriter", "roles/monitoring.metricWriter"]) :
     "${pair[0]}-${pair[1]}" => pair
   }
   project = var.project
   role    = each.value[1]
-  member  = "serviceAccount:${each.value[0] == "core" ? google_service_account.core.email : google_service_account.relay.email}"
+  member  = "serviceAccount:${local.vm_service_accounts[each.value[0]]}"
 }
 
 resource "google_artifact_registry_repository_iam_member" "core_reader" {

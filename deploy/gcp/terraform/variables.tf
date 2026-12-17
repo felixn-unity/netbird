@@ -74,6 +74,11 @@ variable "relays" {
   }
 
   validation {
+    condition     = alltrue([for name in keys(var.relays) : can(regex("^[a-z][-a-z0-9]{1,25}[a-z0-9]$", name))])
+    error_message = "Relay names are lowercase letters, digits and dashes, 3 to 27 characters; each becomes a VM, a DNS label and a service account nb-<name>."
+  }
+
+  validation {
     condition     = length(var.relays) <= 7
     error_message = "Peers race at most 7 relays at once; keep the list at 7 or fewer."
   }
@@ -87,6 +92,12 @@ variable "relay_le_email" {
 
 variable "deletion_protection" {
   description = "Protect Cloud SQL from terraform destroy."
+  type        = bool
+  default     = true
+}
+
+variable "manage_firewall" {
+  description = "Create the firewall rules here. Set false when a central firewall repository owns them."
   type        = bool
   default     = true
 }

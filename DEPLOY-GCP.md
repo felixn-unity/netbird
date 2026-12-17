@@ -227,7 +227,7 @@ Everything open to `0.0.0.0/0`:
 | Each relay's static IP | UDP 3478 | STUN |
 
 The load balancer ports are not firewall rules: Google's edge accepts only the
-forwarding rules' ports. The relay rule is `netbird-relay` in the firewall.
+forwarding rules' ports. The relay rule is `netbird-allow-relay`.
 
 Not open to the world:
 
@@ -245,6 +245,53 @@ IPs for Let's Encrypt and image pulls.
 Peers need nothing inbound on the platform. Direct tunnels between peers use
 the clients' own UDP port (51820 by default) and NAT traversal; where that
 fails, traffic goes through the relays above.
+
+### Service accounts and firewall rules
+
+Every VM has its own service account, and every firewall rule targets service
+accounts, never network tags:
+
+| VM | Service account |
+| --- | --- |
+| Core (whichever VM the group runs) | `netbird-core@<project>.iam.gserviceaccount.com` |
+| Each relay | `nb-<relay name>@<project>.iam.gserviceaccount.com`, e.g. `nb-relay-eu-0` |
+
+`terraform output core_service_account relay_service_accounts` or
+`./deploy.sh sas` prints them. The rules:
+
+| Rule | Source | Target | Ports |
+| --- | --- | --- | --- |
+| `netbird-allow-lb` | `130.211.0.0/22`, `35.191.0.0/16` | core | TCP 443, 8080 |
+| `netbird-allow-iap-ssh` | `35.235.240.0/20` | core and every relay | TCP 22 |
+| `netbird-allow-relay` | `0.0.0.0/0` | every relay | TCP 443, UDP 443, UDP 3478 |
+
+**When a central firewall repository owns the rules**, set
+`manage_firewall = false` (or `MANAGE_FIREWALL=false` in `config.sh`) and
+raise the three rules there against the service accounts above. Order matters:
+
+1. Create the service accounts first:
+   `terraform apply -target=google_service_account.core -target=google_service_account.relay`
+   (or `./deploy.sh iam`).
+2. Get the firewall rules merged and applied.
+3. Apply the rest. A core VM that boots before the load balancer rule exists
+   fails its health checks and is recreated every few minutes; a relay that
+   boots before 443 is open fails the Let's Encrypt challenge until it is
+   rebooted.
+
+Expect a security review on two of them: `netbird-allow-relay` is open to
+`0.0.0.0/0` (justification: relays and STUN must be reachable by every peer
+from any network, and carry only end-to-end encrypted tunnel traffic), and
+`netbird-allow-lb` includes TCP 8080, which is plain HTTP from the load
+balancer to the dashboard container (traffic from the internet is TLS up to
+Google's edge, and the hop after it stays on Google's network).
+
+**Deploying into a shared VPC** (a host project's network, with Cloud SQL
+private access and NAT owned by the network team) is not supported by this
+Terraform yet: it creates its own network, subnets, NAT and the Cloud SQL
+peering. That would need variables for the host network and subnets and those
+resources skipped. Check with the network team too that VMs in the project may
+have external IPs (the `compute.vmExternalIpAccess` org policy), since relays
+need them.
 
 ## Relays
 

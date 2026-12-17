@@ -4,6 +4,7 @@
 #   ./deploy.sh all              every step below, in order
 #   ./deploy.sh <step> [...]     one or more steps
 #   ./deploy.sh roll-core        replace the core VM (new image or config)
+#   ./deploy.sh sas              print the VM service accounts, for firewall rules
 #
 # Steps skip resources that already exist, so a rerun continues where a
 # failed run stopped. They do not update existing resources: change those
@@ -21,7 +22,7 @@ source config.sh
 readonly VM_DIR=../vm
 readonly NET=netbird
 readonly CORE_SA="netbird-core@${PROJECT}.iam.gserviceaccount.com"
-readonly RELAY_SA="netbird-relay@${PROJECT}.iam.gserviceaccount.com"
+readonly MANAGE_FIREWALL="${MANAGE_FIREWALL:-true}"
 readonly REGISTRY="${REGION}-docker.pkg.dev/${PROJECT}/netbird"
 readonly SERVER_IMAGE="${REGISTRY}/server:${SERVER_TAG}"
 readonly SQL_INSTANCE=netbird-pg
@@ -31,6 +32,19 @@ readonly IAP_RANGE="35.235.240.0/20"
 gc() { gcloud --project "$PROJECT" --quiet "$@"; }
 have() { gc "$@" >/dev/null 2>&1; }
 log() { printf '\n== %s\n' "$*"; }
+
+# Each relay has its own service account, nb-<name>, so firewall rules and
+# IAM can name a single relay.
+relay_sa() { echo "nb-${1}@${PROJECT}.iam.gserviceaccount.com"; }
+relay_names() {
+    local r
+    for r in "${RELAYS[@]}"; do echo "${r%%:*}"; done
+}
+relay_sas() {
+    local name
+    for name in $(relay_names); do relay_sa "$name"; done
+}
+join_comma() { paste -sd, -; }
 
 step_apis() {
     log "enable APIs"
@@ -44,10 +58,12 @@ step_iam() {
     log "service accounts"
     have iam service-accounts describe "$CORE_SA" ||
         gc iam service-accounts create netbird-core --display-name "NetBird core VM"
-    have iam service-accounts describe "$RELAY_SA" ||
-        gc iam service-accounts create netbird-relay --display-name "NetBird relay VMs"
-    local sa role
-    for sa in "$CORE_SA" "$RELAY_SA"; do
+    local name sa role
+    for name in $(relay_names); do
+        have iam service-accounts describe "$(relay_sa "$name")" ||
+            gc iam service-accounts create "nb-${name}" --display-name "NetBird relay ${name}"
+    done
+    for sa in "$CORE_SA" $(relay_sas); do
         for role in roles/logging.logWriter roles/monitoring.metricWriter; do
             gc projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$sa" \
                 --role "$role" --condition None >/dev/null
@@ -79,18 +95,38 @@ step_network() {
         gc compute routers nats create netbird-core --router netbird-core --region "$REGION" \
             --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
 
+    step_firewall
+}
+
+# Rules target service accounts, not network tags. With MANAGE_FIREWALL=false
+# a central firewall repository owns them; ./deploy.sh sas prints the targets.
+step_firewall() {
+    if [ "$MANAGE_FIREWALL" != true ]; then
+        log "firewall rules skipped (MANAGE_FIREWALL=$MANAGE_FIREWALL)"
+        return
+    fi
+    log "firewall"
+    local relays
+    relays="$(relay_sas | join_comma)"
     have compute firewall-rules describe netbird-allow-lb ||
         gc compute firewall-rules create netbird-allow-lb --network "$NET" \
             --direction INGRESS --source-ranges "$LB_RANGES" \
-            --target-tags netbird-core --allow tcp:443,tcp:8080
+            --target-service-accounts "$CORE_SA" --allow tcp:443,tcp:8080
     have compute firewall-rules describe netbird-allow-iap-ssh ||
         gc compute firewall-rules create netbird-allow-iap-ssh --network "$NET" \
             --direction INGRESS --source-ranges "$IAP_RANGE" \
-            --target-tags netbird-core,netbird-relay --allow tcp:22
+            --target-service-accounts "${CORE_SA},${relays}" --allow tcp:22
     have compute firewall-rules describe netbird-allow-relay ||
         gc compute firewall-rules create netbird-allow-relay --network "$NET" \
             --direction INGRESS --source-ranges 0.0.0.0/0 \
-            --target-tags netbird-relay --allow tcp:443,udp:443,udp:3478
+            --target-service-accounts "$relays" --allow tcp:443,udp:443,udp:3478
+}
+
+step_sas() {
+    log "service accounts for firewall rules"
+    echo "core: $CORE_SA"
+    local name
+    for name in $(relay_names); do echo "${name}: $(relay_sa "$name")"; done
 }
 
 step_sql() {
@@ -146,7 +182,10 @@ step_secrets() {
         traffic-events-secret scim-token-sha256; do
         grant_secret "netbird-$s" "$CORE_SA"
     done
-    grant_secret netbird-relay-auth-secret "$RELAY_SA"
+    local sa
+    for sa in $(relay_sas); do
+        grant_secret netbird-relay-auth-secret "$sa"
+    done
 }
 
 step_registry() {
@@ -192,7 +231,7 @@ create_core_template() {
     # ^|^ switches the metadata separator to |, since the lists contain commas.
     gc compute instance-templates create "$name" \
         --machine-type "$CORE_MACHINE" --region "$REGION" \
-        --network "$NET" --subnet netbird-core --no-address --tags netbird-core \
+        --network "$NET" --subnet netbird-core --no-address \
         --service-account "$CORE_SA" --scopes cloud-platform \
         --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
         --boot-disk-size 30GB --boot-disk-type pd-balanced \
@@ -319,8 +358,8 @@ step_relays() {
         gc compute instances create "$name" --zone "$zone" \
             --machine-type "$RELAY_MACHINE" \
             --network "$NET" --subnet "netbird-relay-${region}" \
-            --address "$name" --tags netbird-relay \
-            --service-account "$RELAY_SA" --scopes cloud-platform \
+            --address "$name" \
+            --service-account "$(relay_sa "$name")" --scopes cloud-platform \
             --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
             --boot-disk-size 20GB --boot-disk-type pd-balanced \
             --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
@@ -345,7 +384,7 @@ step_dns() {
 
 run_step() {
     case "$1" in
-    apis | iam | network | secrets | sql | registry | image | core | lb | relays | dns)
+    apis | iam | network | firewall | sas | secrets | sql | registry | image | core | lb | relays | dns)
         "step_$1"
         ;;
     roll-core) step_roll_core ;;

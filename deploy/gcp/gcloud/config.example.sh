@@ -17,7 +17,9 @@ CORE_MACHINE="e2-standard-4"         # e2-standard-8 for ~5,000 peers, see DEPLO
 SQL_TIER="db-custom-2-7680"           # 2 vCPU, 7.5 GB
 RELAY_MACHINE="e2-standard-2"
 
-# One entry per relay: name:region:zone. Keep the list at 7 or fewer.
+# One entry per relay: name:region:zone. Keep the list at 7 or fewer. Names are
+# lowercase letters, digits and dashes, at most 27 characters: each becomes a
+# VM, a DNS label and a service account nb-<name>.
 RELAYS=(
     "relay-eu-0:europe-west1:europe-west1-b"
     "relay-eu-1:europe-west1:europe-west1-c"
@@ -29,3 +31,7 @@ RELAYS=(
 
 # Optional: contact address for Let's Encrypt expiry notices on relays.
 RELAY_LE_EMAIL=""
+
+# false when a central firewall repository owns the rules; ./deploy.sh sas
+# prints the service accounts they target.
+MANAGE_FIREWALL=true
