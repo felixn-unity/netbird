@@ -235,6 +235,27 @@ Mapped onto this layout:
 | Relays | `e2-standard-2` (2 vCPU / 8 GB), 2 per region | Meets it. e2-standard-2 egress is capped at 4 Gbps. |
 | Load balancer | global external ALB | Meets it, with the stream limits in [The load balancer](#the-load-balancer). |
 
+### The document's architecture, evaluated against this fork
+
+| Hint | Status here | What it would take |
+| --- | --- | --- |
+| Two active management copies | **Not possible as is.** Peer update channels live in process memory (`management/internals/controllers/network_map/update_channel/updatechannel.go`), so a change made on one copy never reaches peers connected to the other. | A cross-copy update bus (NATS, or Postgres LISTEN/NOTIFY), plus Redis for shared caches, plus making event streaming shippers run on one copy only (two would race on the cursors and send duplicates). High-risk fork work: design first. |
+| Two active signal copies | **Not possible as is, but prepared.** Signal already talks to a `messageDispatcher` interface (`signal/server/signal.go:66`). The open source module behind it (`netbirdio/signal-dispatcher`) only delivers within one process; the commercial build swaps in a NATS one. | A NATS-backed dispatcher. The smallest of the three steps. |
+| Control plane NATS (3 nodes) | Not used. | Needed only for the two rows above. |
+| Redis | Supported (`NB_CACHE_REDIS_ADDRESS`), not needed with one copy. | Memorystore when there is more than one management copy. One-time tokens are consumed with GET-and-delete, so they must be shared. |
+| Separate traffic logs pipeline | **Different design.** Clients send traffic events to the core server, which keeps them in a bounded buffer in the main database and ships them. Telemetry and the control plane share one VM and one Cloud SQL instance. | Load test first. At 5,000 peers this is the most likely bottleneck; if it shows, move traffic events to their own database or service. |
+| Managed load balancer, gRPC and WebSocket on 443 | Matches. | |
+| Under 5 ms between core services | Matches: the core VM and Cloud SQL share a region. | |
+| Relays 2 per region, 1 Gbps | Matches. | |
+| Primary and replica Postgres | Matches (regional Cloud SQL). | |
+
+**Recommendation.** Go live on the single core VM, sized up, and accept a few
+minutes of control-plane outage on VM loss or upgrade; established tunnels keep
+working through it. Before go-live, load test with simulated peers at the
+expected count and watch core CPU, Cloud SQL CPU and traffic event ingestion.
+Plan active-active only if that outage is unacceptable, in this order: NATS
+signal dispatcher, Redis, then the management update bus.
+
 Set the core size with `core_machine_type` in `terraform.tfvars` or
 `CORE_MACHINE` in `config.sh`. A change recreates the core VM, so do it in a
 maintenance window. Without a second management copy, the document's
@@ -331,6 +352,8 @@ test project, but it cannot update or remove anything.
 
 - [ ] Size the core VM for the expected peer count (see
       [Sizing for production](#sizing-for-production)): 8 vCPU for 5,000 peers.
+- [ ] Load test with simulated peers at the expected count, including traffic
+      events, and check core CPU and Cloud SQL CPU.
 - [ ] Apply in a test project end to end.
 - [ ] A peer stays connected for a day through the load balancer without
       repeated reconnects in its log.
