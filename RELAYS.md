@@ -315,6 +315,96 @@ server:
 Restart management after changing the list; peers pick it up on their next
 sync.
 
+## Adding and removing relays
+
+### What the main stack runs today
+
+The combined server (`netbird-server`) has its own relay and STUN built in.
+With no `relays` or `stuns` in `config.yaml` it hands peers one relay, its own
+address (`rel://` or `rels://` from `exposedAddress`), and one STUN server on
+UDP 3478. The startup log shows what it hands out:
+
+```text
+Relay addresses: [rel://localhost:8091]
+STUN server listening on UDP port 3478
+```
+
+That works from one location. Peers far from it get slow relayed traffic, and a
+management outage also takes out the only relay.
+
+### The switch is all or nothing
+
+- Listing any address under `server.relays` turns the built-in relay off. Peers
+  get exactly that list (`combined/cmd/config.go:354`).
+- Listing any server under `server.stuns` turns the built-in STUN off, and
+  peers get exactly that list (`combined/cmd/config.go:370`).
+
+There is no "built-in plus external". If you want a relay in the management
+region, deploy it as a standalone relay pod there and list it like the others.
+
+### Moving from the built-in relay to standalone relays
+
+1. Deploy the relays per region as described above: a StatefulSet, one load
+   balancer and static IP per pod, an A record per pod, a certificate, and STUN
+   on (`NB_ENABLE_STUN=true`, UDP 3478). Include the management region.
+2. Give every relay the same `NB_AUTH_SECRET`, and put that value in
+   `server.relays.secret`. The built-in relay used `server.authSecret`; reusing
+   it is fine, a new one is cleaner.
+3. Check each relay from outside before listing it (see
+   [Verification after rollout](#verification-after-rollout), step 1), and
+   check STUN answers on UDP 3478.
+4. Add both lists to `config.yaml`:
+
+   ```yaml
+   server:
+     relays:
+       addresses:
+         - "rels://relay-eu-0.relay.example.com:443"
+         - "rels://relay-us-0.relay.example.com:443"
+         - "rels://relay-ap-0.relay.example.com:443"
+       credentialsTTL: "24h"
+       secret: "<relay auth secret>"
+     stuns:
+       - uri: "stun:relay-eu-0.relay.example.com:3478"
+         proto: "udp"
+       - uri: "stun:relay-us-0.relay.example.com:3478"
+         proto: "udp"
+   ```
+
+5. Restart `netbird-server`. The log should no longer say "Relay server
+   created" or "STUN server listening", and `Relay addresses:` should show the
+   new list.
+6. On a test peer, `netbird status -d` lists the new relays and a home relay
+   near the peer. Existing tunnels move over on the next sync.
+7. Close UDP 3478 and stop routing relay traffic to `netbird-server` on its
+   load balancer. It now serves only the dashboard API, gRPC and SCIM.
+
+Roll back by removing both lists and restarting; the built-in relay and STUN
+come back.
+
+### Adding a relay or a region
+
+1. Reserve the IP, create the Service and DNS record, and scale the StatefulSet
+   (or create the region's StatefulSet).
+2. Wait for readiness: it dials its own public address, so ready means the
+   certificate and DNS work.
+3. Add its `rels://` address to `server.relays.addresses`, and its STUN URI to
+   `server.stuns` when it is the first relay in that region.
+4. Restart management. Peers get the list on their next sync.
+
+Keep the list at 7 or fewer (see [Topology](#topology)). One STUN server per
+region is enough.
+
+### Removing a relay
+
+Take it out of the list before the pod goes away:
+
+1. Remove its address (and STUN URI) from `config.yaml` and restart management.
+2. Wait at least a few minutes, so peers resync and pick another home relay.
+   Peers still connected to it move when it disappears, with backoff.
+3. Then delete the pod, its Service, IP and DNS record. With a StatefulSet,
+   remove the highest-numbered pod so the names of the others stay valid.
+
 ## Authentication
 
 Two models exist; this deployment starts with the first.

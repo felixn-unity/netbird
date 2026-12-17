@@ -312,19 +312,18 @@ stops management from starting, rather than silently disabling the feature.
 ## Local stack
 
 `dev/okta-local` has it on: `up.sh` generates `TRAFFIC_EVENTS_SECRET`, Caddy
-routes `/flow.FlowService/*`, the dashboard runs with `NETBIRD_LICENSED=true`,
-and NDJSON lands in `dev/okta-local/data/export`. Two disposable test peers
+routes `/flow.FlowService/*`, and the dashboard runs with `NETBIRD_LICENSED=true`.
+The server keeps only the short local buffer (no NDJSON export) and ships
+nothing until an event streaming integration is enabled. Two disposable test peers
 run with `docker compose --profile clients up -d` once `CLIENT_SETUP_KEY` is
 set in `.env`. They share a forwarder's network namespace so the
 `localhost:8091` URLs management hands out reach the server, run with
 `NB_FORCE_USERSPACE_FIREWALL=true` (see above), and keep their state in named
 volumes so a recreate does not register a new peer.
 
-`log-catcher` (same profile) is a fake log platform that prints what it
-receives. Connect Generic HTTP with `http://log-catcher.local:8080/ingest` (the
-dashboard refuses host names without a dot); the stack
-sets `NB_EVENT_STREAMING_ALLOW_HTTP=true` for it. Watch it with
-`docker compose logs -f log-catcher`.
+To test a Generic HTTP endpoint, use an `https` URL. For a plain-http
+collector on a private network, set `NB_EVENT_STREAMING_ALLOW_HTTP=true` on
+`netbird-server`.
 
 The forwarders skip Caddy. Through Caddy every long-lived gRPC stream (Sync,
 Job, Signal, flow events) is reset about every 60 seconds with
