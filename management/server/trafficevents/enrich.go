@@ -55,9 +55,15 @@ type snapshot struct {
 	peersByIP map[netip.Addr]*nbpeer.Peer
 	groups    map[string][]string
 	users     map[string]*types.User
-	policies  map[string]string
+	policies  map[string]policyRef
 	resources map[string]*resourceTypes.NetworkResource
 	routes    map[string]*route.Route
+}
+
+// policyRef names a policy by its internal ID, so the dashboard can link it.
+type policyRef struct {
+	id   string
+	name string
 }
 
 // enricher resolves the IDs and addresses in a flow event to names, using a
@@ -138,7 +144,7 @@ func (e *enricher) index(acc *types.Account) *snapshot {
 		peersByIP: make(map[netip.Addr]*nbpeer.Peer, len(acc.Peers)),
 		groups:    make(map[string][]string, len(acc.Peers)),
 		users:     acc.Users,
-		policies:  make(map[string]string, len(acc.Policies)),
+		policies:  make(map[string]policyRef, 2*len(acc.Policies)),
 		resources: make(map[string]*resourceTypes.NetworkResource, len(acc.NetworkResources)),
 		routes:    make(map[string]*route.Route, len(acc.Routes)),
 	}
@@ -159,14 +165,19 @@ func (e *enricher) index(acc *types.Account) *snapshot {
 			s.groups[peerID] = append(s.groups[peerID], id)
 		}
 	}
+	// Clients report the public IDs they were sent, so index by both.
 	for _, p := range acc.Policies {
-		s.policies[p.ID] = p.Name
+		ref := policyRef{id: p.ID, name: p.Name}
+		s.policies[p.ID] = ref
+		addPublicID(s.policies, p.PublicID, ref)
 	}
 	for _, r := range acc.NetworkResources {
 		s.resources[r.ID] = r
+		addPublicID(s.resources, r.PublicID, r)
 	}
 	for id, r := range acc.Routes {
 		s.routes[string(id)] = r
+		addPublicID(s.routes, r.PublicID, r)
 	}
 	return s
 }
@@ -220,7 +231,9 @@ func (s *snapshot) toRow(accountID string, reporter *nbpeer.Peer, ev *flowproto.
 	s.setUser(row, srcPeer, dstPeer, reporter)
 	if ruleID := clientID(f.GetRuleId()); ruleID != "" {
 		row.PolicyID = ruleID
-		row.PolicyName = s.policies[ruleID]
+		if ref, ok := s.policies[ruleID]; ok {
+			row.PolicyID, row.PolicyName = ref.id, ref.name
+		}
 	}
 	row.SearchText = searchText(row)
 	return row
@@ -348,4 +361,14 @@ func clampInt64(v uint64) int64 {
 		return 1<<63 - 1
 	}
 	return int64(v)
+}
+
+// addPublicID indexes v under its public ID too, without shadowing an internal ID.
+func addPublicID[V any](m map[string]V, publicID string, v V) {
+	if publicID == "" {
+		return
+	}
+	if _, taken := m[publicID]; !taken {
+		m[publicID] = v
+	}
 }

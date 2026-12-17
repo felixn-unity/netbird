@@ -42,6 +42,15 @@ func (s *BaseServer) TrafficEvents() *trafficevents.Service {
 		}
 
 		nbgrpc.SetFlowConfigBuilder(svc.FlowConfigBuilder())
+		s.AfterInit(func(s *BaseServer) {
+			pusher, ok := s.SecretsManager().(configPusher)
+			if !ok {
+				return
+			}
+			svc.OnSettingsChange(func(accountID string) {
+				pusher.PushConfig(context.Background(), accountID)
+			})
+		})
 		svc.Start()
 		s.OnStop(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), trafficEventsStopTimeout)
@@ -51,6 +60,11 @@ func (s *BaseServer) TrafficEvents() *trafficevents.Service {
 		log.Infof("traffic events enabled, peers report to %s", cfg.URL)
 		return svc
 	})
+}
+
+// configPusher re-sends NetbirdConfig to an account's connected peers.
+type configPusher interface {
+	PushConfig(ctx context.Context, accountID string)
 }
 
 // extraSettingsManager stores the dashboard's traffic events toggles when the

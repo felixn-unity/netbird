@@ -235,6 +235,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_licensed_stubs", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		registerLicensedStubs(apiRouter)
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_scim", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerSCIMEndpoints(apiRouter); err != nil {

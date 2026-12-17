@@ -287,3 +287,26 @@ func TestConfigFromEnv(t *testing.T) {
 	assert.Equal(t, 48*time.Hour, cfg.Retention)
 	assert.Equal(t, fmt.Sprint(defaultExportFileMaxMB), fmt.Sprint(cfg.ExportFileMaxMB))
 }
+
+func TestSettingsManagerNotifiesOnChangeOnly(t *testing.T) {
+	h := newHarness(t)
+	changed := make(chan string, 4)
+	h.settings.OnChange(func(accountID string) { changed <- accountID })
+
+	_, err := h.settings.UpdateExtraSettings(context.Background(), testAccount, "", &types.ExtraSettings{FlowEnabled: true})
+	require.NoError(t, err)
+	select {
+	case <-changed:
+		t.Fatal("an unchanged save must not push config to peers")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	_, err = h.settings.UpdateExtraSettings(context.Background(), testAccount, "", &types.ExtraSettings{FlowEnabled: false})
+	require.NoError(t, err)
+	select {
+	case id := <-changed:
+		assert.Equal(t, testAccount, id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("a change must notify")
+	}
+}

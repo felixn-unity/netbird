@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -34,8 +35,15 @@ type SettingsManager struct {
 	db  *gorm.DB
 	cfg *Config
 
-	mu    sync.RWMutex
-	cache map[string]accountSettings
+	mu       sync.RWMutex
+	cache    map[string]accountSettings
+	onChange atomic.Pointer[func(accountID string)]
+}
+
+// OnChange registers fn to run, in its own goroutine, after an account's
+// settings change.
+func (m *SettingsManager) OnChange(fn func(accountID string)) {
+	m.onChange.Store(&fn)
 }
 
 var _ extra_settings.Manager = (*SettingsManager)(nil)
@@ -93,6 +101,9 @@ func (m *SettingsManager) UpdateExtraSettings(ctx context.Context, accountID, _ 
 	m.mu.Lock()
 	m.cache[accountID] = next
 	m.mu.Unlock()
+	if fn := m.onChange.Load(); fn != nil {
+		go (*fn)(accountID)
+	}
 	return true, nil
 }
 

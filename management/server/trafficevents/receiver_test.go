@@ -39,6 +39,7 @@ const (
 	routerID     = "peer-router"
 	resourceID   = "res-db"
 	policyID     = "pol-1"
+	policyPubID  = "pol-public-1"
 	testInterval = time.Minute
 )
 
@@ -98,7 +99,7 @@ func testAccountData() *fakeAccounts {
 				"user-felix": {Id: "user-felix", Email: "felix@example.com", Name: "Felix"},
 				"user-ops":   {Id: "user-ops", Email: "ops@example.com", Name: "Ops"},
 			},
-			Policies: []*types.Policy{{ID: policyID, Name: "laptops to databases"}},
+			Policies: []*types.Policy{{ID: policyID, PublicID: policyPubID, Name: "laptops to databases"}},
 			NetworkResources: []*resourceTypes.NetworkResource{
 				{ID: resourceID, Name: "orders-db", Type: resourceTypes.Host},
 			},
@@ -423,6 +424,22 @@ func TestReceiverAcceptsPeerThatJoinedAfterSnapshot(t *testing.T) {
 	rows := storedRows(t, h.store)
 	require.Len(t, rows, 2)
 	assert.Equal(t, "new-peer", rows[1].Source.Name, "the new peer should be resolved after the reload")
+}
+
+func TestReceiverResolvesPolicyByPublicID(t *testing.T) {
+	h := newHarness(t)
+	client, acks := startClient(t, h, laptopID)
+
+	// Clients carry the public policy ID from the network map, not the internal one.
+	ev := laptopToResource(uuid.New())
+	ev.FlowFields.RuleId = []byte(policyPubID)
+	sendWhenReady(t, client, ev)
+	waitAck(t, acks)
+
+	rows := storedRows(t, h.store)
+	require.Len(t, rows, 1)
+	assert.Equal(t, policyID, rows[0].PolicyID, "the public ID should map to the internal policy ID")
+	assert.Equal(t, "laptops to databases", rows[0].PolicyName, "the policy name should resolve")
 }
 
 func TestReceiverStoresInvalidClientBytesSafely(t *testing.T) {

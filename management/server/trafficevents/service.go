@@ -98,6 +98,10 @@ func NewService(ctx context.Context, cfg *Config, deps Deps) (*Service, error) {
 // Settings returns the manager that stores the dashboard's traffic events toggles.
 func (s *Service) Settings() extra_settings.Manager { return s.settings }
 
+// OnSettingsChange registers fn to run after an account's traffic events
+// settings change, so peers can be sent their new flow configuration.
+func (s *Service) OnSettingsChange(fn func(accountID string)) { s.settings.OnChange(fn) }
+
 // FlowConfigBuilder returns the builder for the per-peer FlowConfig.
 func (s *Service) FlowConfigBuilder() *FlowConfigBuilder { return s.flowConfig }
 

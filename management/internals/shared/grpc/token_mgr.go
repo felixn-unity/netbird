@@ -52,6 +52,7 @@ type TimeBasedAuthSecretsManager struct {
 	wgKey           wgtypes.Key
 	peerAuthCfg     nbconfig.PeerAuth
 	peerAuth        *peerAuthIssuer
+	refreshing      map[string]refreshingPeer
 }
 
 type Token auth.Token
@@ -88,6 +89,7 @@ func NewTimeBasedAuthSecretsManager(updateManager network_map.PeersUpdateManager
 		relayCfg:        relayCfg,
 		turnCancelMap:   make(map[string]chan struct{}),
 		relayCancelMap:  make(map[string]chan struct{}),
+		refreshing:      make(map[string]refreshingPeer),
 		settingsManager: settingsManager,
 		groupsManager:   groupsManager,
 		wgKey:           key,
@@ -188,6 +190,7 @@ func (m *TimeBasedAuthSecretsManager) CancelRefresh(peerID string) {
 	defer m.mux.Unlock()
 	m.cancelTURN(peerID)
 	m.cancelRelay(peerID)
+	delete(m.refreshing, peerID)
 }
 
 // SetupRefresh starts peer credentials refresh
@@ -197,6 +200,7 @@ func (m *TimeBasedAuthSecretsManager) SetupRefresh(ctx context.Context, accountI
 
 	m.cancelTURN(peerID)
 	m.cancelRelay(peerID)
+	m.refreshing[peerID] = refreshingPeer{accountID: accountID, keys: keys}
 
 	if m.turnCfg != nil && m.turnCfg.TimeBasedCredentials {
 		turnCancel := make(chan struct{}, 1)
